@@ -105,7 +105,7 @@ typedef NS_ENUM(NSInteger, FlowPickMode) {
 
 + (NSMutableDictionary *)newStepOfKind:(NSString *)kind;
 /// 深拷贝一步（含成立/不成立分支，全部转成可变），用于「复制到下方」
-+ (NSMutableDictionary *)mutableStepFromStep:(NSDictionary *step);
++ (NSMutableDictionary *)mutableStepFromStep:(NSDictionary *)step;
 /// 同上去掉身份字段（UID / 框选画面方向）：复制出来的是另一步，不能共用同一张截图
 + (NSMutableDictionary *)duplicateStepFromStep:(NSDictionary *)step;
 
