@@ -17,6 +17,7 @@
 #import "Touch.h"
 #import "ColorPicker.h"
 #import "ScreenMatch.h"
+#import "Screen.h"
 #import "TextRecognization/TextRecognizer.h"
 #import "Process.h"
 #import "UIKeyboard.h"
@@ -270,7 +271,7 @@ static NSArray<NSDictionary<NSString *, id> *> *fwGroupsForKind(NSString *kind)
     ];
     if ([kind isEqualToString:kFlowImage]) return @[
         @{ @"title": @"模板", @"keys": @[ @"Template" ] },
-        @{ @"title": @"匹配", @"keys": @[ @"Threshold" ] },
+        @{ @"title": @"匹配", @"keys": @[ @"Threshold", @"ClickFound" ] },
         @{ @"title": @"搜索范围", @"keys": @[ @"Mode" ] },
         @{ @"title": @"区域", @"keys": @[ @"X1", @"Y1", @"X2", @"Y2" ] },
     ];
@@ -579,6 +580,14 @@ static void fwPersistSchedule(NSString *bundlePath, NSString *startMode, NSStrin
 @end
 
 @interface FlowWindow () <UITextFieldDelegate, PHPickerViewControllerDelegate>
+- (void)addStepOfKind:(NSString *)kind toSteps:(NSMutableArray *)steps atIndex:(NSInteger)index;
+- (void)showAddSheetInsertingAt:(NSInteger)index steps:(NSMutableArray *)steps;
+- (void)showAddSheetAfterStep:(NSMutableDictionary *)step inSteps:(NSMutableArray *)steps;
+- (void)resetHistory;
+- (void)recordHistory;
+- (void)applyHistorySnapshot;
+- (void)notifyHistoryChanged;
+- (NSString *)pickFramePathForStep:(NSMutableDictionary *)step createFolder:(BOOL)create;
 @end
 
 static FlowWindow *_fwShared = nil;
@@ -596,6 +605,12 @@ static FlowWindow *_fwShared = nil;
     NSMutableArray<FWStepRowView *> *_rows;      // 当前列表里所有层级的步骤行
     NSMutableArray<NSDictionary *>  *_spans;     // 每一层容器的纵向区间（选拖动落点用）
     NSMutableArray<NSDictionary *>  *_branchLabels; // 分支标题 / 空分支提示（拖动容器时一起隐藏）
+
+    // 撤销 / 恢复：每次落盘记一份流程快照
+    NSMutableArray<NSDictionary *> *_history;
+    NSInteger                       _historyIndex;
+    NSTimeInterval                  _historyTime;       // 上一步的时间，用来把连续输入合并成一步
+    BOOL                            _applyingHistory;   // 正在套用快照，落盘不要再记一步
     FWStepRowView               *_dragRow;
     NSMutableArray               *_dragSourceSteps;
     NSInteger                     _dragSourceIndex;
@@ -686,6 +701,7 @@ static FlowWindow *_fwShared = nil;
     _stack = [NSMutableArray array];
     [_stack addObject:[self rootPage]];
     _animateTransition = YES;
+    [self resetHistory];
     [self refresh];
     if (_handwritten) {
         showAlertBox(@"提示", @"这个脚本的 main.py 是手写的，这里的每次修改都会实时覆盖它。", 3);
@@ -700,6 +716,101 @@ static FlowWindow *_fwShared = nil;
         ![FlowScript writeGeneratedScriptForFlow:_flow toBundle:_bundlePath error:&error]) {
         showAlertBox(@"错误", error.localizedDescription ?: @"保存失败。", 999);
     }
+    if (!_applyingHistory) [self recordHistory];
+}
+
+#pragma mark - 撤销 / 恢复
+
+// 深拷贝一份流程：撤销栈里存的必须是独立快照，不能和正在编辑的数组共享对象
+static id fwDeepCopy(id object)
+{
+    if ([object isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *copy = [NSMutableDictionary dictionaryWithCapacity:[object count]];
+        for (id key in object) copy[key] = fwDeepCopy(object[key]);
+        return copy;
+    }
+    if ([object isKindOfClass:[NSArray class]]) {
+        NSMutableArray *copy = [NSMutableArray arrayWithCapacity:[object count]];
+        for (id value in object) [copy addObject:fwDeepCopy(value)];
+        return copy;
+    }
+    return object;
+}
+
+- (void)resetHistory {
+    _history = [NSMutableArray array];
+    _historyIndex = -1;
+    _historyTime = 0;
+    if (_flow) [_history addObject:fwDeepCopy(_flow)];
+    _historyIndex = 0;
+    [self notifyHistoryChanged];
+}
+
+// 落盘之后记一步。和上一步完全一样就不记（同一个输入框连续改两次不会塞两条）；
+// 输入框是每敲一个字就落盘的，0.9 秒内的连续改动合并成一步，撤销才是「退回改之前」而不是逐字退。
+- (void)recordHistory {
+    if (!_flow) return;
+    if (!_history) { [self resetHistory]; return; }
+    NSDictionary *current = fwDeepCopy(_flow);
+    if (_historyIndex >= 0 && _historyIndex < (NSInteger)_history.count &&
+        [_history[_historyIndex] isEqualToDictionary:current]) {
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL merge = (_historyTime > 0 && now - _historyTime < 0.9 &&
+                  _historyIndex == (NSInteger)_history.count - 1 && _historyIndex > 0);
+    if (merge) {
+        _history[_historyIndex] = current;
+        _historyTime = now;
+        [self notifyHistoryChanged];
+        return;
+    }
+    if (_historyIndex + 1 < (NSInteger)_history.count) {
+        [_history removeObjectsInRange:NSMakeRange((NSUInteger)_historyIndex + 1,
+                                                  _history.count - (NSUInteger)_historyIndex - 1)];
+    }
+    [_history addObject:current];
+    // 只留最近 40 步，长脚本连续拖动排序也不会把内存吃光
+    while (_history.count > 40) [_history removeObjectAtIndex:0];
+    _historyIndex = (NSInteger)_history.count - 1;
+    _historyTime = now;
+    [self notifyHistoryChanged];
+}
+
+- (BOOL)canUndo { return _historyIndex > 0; }
+- (BOOL)canRedo { return _history && _historyIndex + 1 < (NSInteger)_history.count; }
+
+- (void)undo {
+    if (![self canUndo]) return;
+    _historyIndex--;
+    [self applyHistorySnapshot];
+}
+
+- (void)redo {
+    if (![self canRedo]) return;
+    _historyIndex++;
+    [self applyHistorySnapshot];
+}
+
+- (void)applyHistorySnapshot {
+    if (_historyIndex < 0 || _historyIndex >= (NSInteger)_history.count) return;
+    _applyingHistory = YES;
+    // 参数子浮窗里挂的还是旧流程的那一步，整份换掉之后它已经不属于任何列表了，先收起来
+    [self dismissSubAnimated:NO];
+    _flow = fwDeepCopy(_history[_historyIndex]);
+    // 页面栈里存的是旧流程的数组指针，整份换掉之后必须回到根页，否则会往已经作废的数组里写
+    _stack = [NSMutableArray array];
+    [_stack addObject:[self rootPage]];
+    _animateTransition = YES;
+    [self autosave];
+    _applyingHistory = NO;
+    _historyTime = 0;   // 撤销 / 恢复之后的第一次改动要独立成一步，别被合并进去
+    [self refreshKeepingScroll];
+    [self notifyHistoryChanged];
+}
+
+- (void)notifyHistoryChanged {
+    [[FunctionWindow shared] refreshHistoryButtons];
 }
 
 - (NSMutableDictionary *)rootPage {
@@ -731,21 +842,36 @@ static FlowWindow *_fwShared = nil;
     [self refresh];
 }
 
-// 加一步：落盘后直接在子浮窗里打开它的参数
+// 新建步骤的默认值：存在 App 的全局配置里（config.plist 的 step_defaults），所有脚本共用一套。
+// 以前是每个脚本各存一份（flow.plist 的 StepDefaults），换脚本就得重设一遍，已废弃。
+static NSDictionary *fwGlobalStepDefaults(NSString *kind)
+{
+    NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:getCommonConfigFilePath()];
+    NSDictionary *all = [config[@"step_defaults"] isKindOfClass:[NSDictionary class]]
+        ? config[@"step_defaults"] : nil;
+    NSDictionary *one = [all[kind] isKindOfClass:[NSDictionary class]] ? all[kind] : nil;
+    return one;
+}
+
+// 加一步：落盘后直接在子浮窗里打开它的参数。index < 0 = 加到最后
 - (void)addStepOfKind:(NSString *)kind toSteps:(NSMutableArray *)steps {
+    [self addStepOfKind:kind toSteps:steps atIndex:-1];
+}
+
+- (void)addStepOfKind:(NSString *)kind toSteps:(NSMutableArray *)steps atIndex:(NSInteger)index {
     if (!steps) return;
     NSMutableDictionary *step = [FlowScript newStepOfKind:kind];
     if (!step) return;
-    // 设置里定制的默认值覆盖内置默认；只在这一刻生效，已有步骤不受影响
-    NSDictionary *defaults = [_flow[@"StepDefaults"] isKindOfClass:[NSDictionary class]]
-        ? _flow[@"StepDefaults"][kind] : nil;
-    if ([defaults isKindOfClass:[NSDictionary class]]) {
+    // 全局默认值覆盖内置默认；只在这一刻生效，已有步骤不受影响
+    NSDictionary *defaults = fwGlobalStepDefaults(kind);
+    if (defaults) {
         for (NSString *key in defaults) {
             if ([key isEqualToString:@"Kind"]) continue;
             step[key] = defaults[key];
         }
     }
-    [steps addObject:step];
+    if (index < 0 || index > (NSInteger)steps.count) index = (NSInteger)steps.count;
+    [steps insertObject:step atIndex:(NSUInteger)index];
     [self autosave];
     [self refresh];
     [self showParamsSubForStep:step parentSteps:steps];
@@ -1003,31 +1129,65 @@ static FlowWindow *_fwShared = nil;
     [self refreshKeepingScroll];
 }
 
-// 长按行的菜单：复制到下方
+// 长按行的菜单：在下方新建 / 复制到下方
 - (void)showCopyMenuForRow:(FWStepRowView *)row step:(NSMutableDictionary *)step {
     [self showCopyMenuForRow:row step:step steps:[self currentSteps]];
 }
 
 - (void)showCopyMenuForRow:(FWStepRowView *)row step:(NSMutableDictionary *)step steps:(NSMutableArray *)steps {
     __weak typeof(self) weakSelf = self;
-    ZXShowMiniMenuNearView(row, @[ @{
-        @"title": @"复制到下方",
-        @"icon": @"doc.on.doc",
-        @"action": ^{
-            FlowWindow *strongSelf = weakSelf;
-            if (!strongSelf || !steps) return;
-            NSUInteger index = [steps indexOfObjectIdenticalTo:step];
-            if (index == NSNotFound) return;
-            NSMutableDictionary *copy = [FlowScript mutableStepFromStep:step];
-            if (!copy) return;
-            [steps insertObject:copy atIndex:index + 1];
-            [strongSelf autosave];
-            [strongSelf refreshKeepingScroll];
+    ZXShowMiniMenuNearView(row, @[
+        @{
+            @"title": @"在下方新建步骤",
+            @"icon": @"plus.circle",
+            @"action": ^{
+                FlowWindow *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf showAddSheetAfterStep:step inSteps:steps];
+            },
         },
-    } ]);
+        @{
+            @"title": @"复制到下方",
+            @"icon": @"doc.on.doc",
+            @"action": ^{
+                FlowWindow *strongSelf = weakSelf;
+                if (!strongSelf || !steps) return;
+                NSUInteger index = [steps indexOfObjectIdenticalTo:step];
+                if (index == NSNotFound) return;
+                NSMutableDictionary *copy = [FlowScript duplicateStepFromStep:step];
+                if (!copy) return;
+                [steps insertObject:copy atIndex:index + 1];
+                [strongSelf autosave];
+                [strongSelf refreshKeepingScroll];
+            },
+        },
+    ]);
 }
 
 #pragma mark - 取点
+
+// 每一步一个稳定的 UID：框选画面的文件名靠它，步骤被复制 / 拖动也不会串
+static NSString *fwStepUID(NSMutableDictionary *step)
+{
+    NSString *uid = [step[@"UID"] isKindOfClass:[NSString class]] ? step[@"UID"] : nil;
+    if (uid.length == 0) {
+        uid = [[NSUUID UUID] UUIDString];
+        step[@"UID"] = uid;
+    }
+    return uid;
+}
+
+// 框选画面的存档路径：脚本包里 pick/<UID>.jpg（跟着脚本走，导出 / 删除都一起处理）
+- (NSString *)pickFramePathForStep:(NSMutableDictionary *)step createFolder:(BOOL)create
+{
+    if (_bundlePath.length == 0 || !step) return nil;
+    NSString *folder = [_bundlePath stringByAppendingPathComponent:@"pick"];
+    if (create) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:folder
+                                 withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    return [folder stringByAppendingPathComponent:[fwStepUID(step) stringByAppendingString:@".jpg"]];
+}
 
 // 取点器要盖在游戏上，面板和子浮窗都先让开；取完再放回来
 - (void)beginPickingForStep:(NSMutableDictionary *)step type:(FlowStepType *)type {
@@ -1057,9 +1217,25 @@ static FlowWindow *_fwShared = nil;
         if (x1 && y1) { pickStart = CGPointMake(x1.doubleValue, y1.doubleValue); hasPickStart = YES; }
         if (x2 && y2) { pickEnd = CGPointMake(x2.doubleValue, y2.doubleValue); hasPickEnd = YES; }
     }
+
+    // 框选 / 识图：上次编辑存过这一屏就铺回去。不然重新抓一帧，画面早跑掉了，
+    // 已保存的选区落在一张不相干的截图上，用户根本没法接着调。
+    UIImage *restoredFrame = nil;
+    NSInteger restoredOrientation = 0;
+    if (mode == FlowPickModeRect || mode == FlowPickModeTemplate) {
+        NSString *framePath = [self pickFramePathForStep:step createFolder:NO];
+        if (framePath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:framePath]) {
+            restoredFrame = [UIImage imageWithContentsOfFile:framePath];
+            restoredOrientation = [step[@"FrameOrientation"] integerValue];
+            if (restoredFrame && restoredOrientation <= 0) restoredOrientation = UIInterfaceOrientationPortrait;
+        }
+    }
+
     [PickOverlay presentWithMode:mode
                     initialStart:pickStart hasStart:hasPickStart
                       initialEnd:pickEnd hasEnd:hasPickEnd
+                   restoredFrame:restoredFrame
+             restoredOrientation:restoredOrientation
                       completion:^(NSDictionary *result) {
         FlowWindow *strongSelf = weakSelf;
         if (!strongSelf) return;
@@ -1138,6 +1314,15 @@ static FlowWindow *_fwShared = nil;
     // 识图（模板）取点时，除了记下区域坐标，还要把后台保存的模板图文件名存进 Template
     if (mode == FlowPickModeTemplate) {
         if ([result[kPickTemplate] length] > 0) step[@"Template"] = result[kPickTemplate];
+    }
+    // 把这次框选的整屏画面存进脚本包：下次进编辑铺同一张图，选区才对得上
+    UIImage *frame = [result[kPickFrame] isKindOfClass:[UIImage class]] ? result[kPickFrame] : nil;
+    if (frame && (mode == FlowPickModeRect || mode == FlowPickModeTemplate)) {
+        NSString *path = [self pickFramePathForStep:step createFolder:YES];
+        NSData *jpeg = UIImageJPEGRepresentation(frame, 0.6);
+        if (path.length > 0 && jpeg.length > 0 && [jpeg writeToFile:path atomically:YES]) {
+            step[@"FrameOrientation"] = @([result[kPickFrameOrientation] integerValue]);
+        }
     }
 }
 
@@ -2220,7 +2405,17 @@ static void fwFetchLatestVersion(NSUInteger index, void (^completion)(NSString *
 #pragma mark - 子浮窗：添加步骤
 
 - (void)showAddSheet {
-    NSMutableArray *targetSteps = [self currentSteps];
+    [self showAddSheetInsertingAt:-1 steps:[self currentSteps]];
+}
+
+// 长按某一步 →「在下方新建步骤」：加在这一步后面，不是加到最后
+- (void)showAddSheetAfterStep:(NSMutableDictionary *)step inSteps:(NSMutableArray *)steps {
+    if (!step || !steps) return;
+    NSUInteger idx = [steps indexOfObjectIdenticalTo:step];
+    [self showAddSheetInsertingAt:(idx == NSNotFound ? -1 : (NSInteger)idx + 1) steps:steps];
+}
+
+- (void)showAddSheetInsertingAt:(NSInteger)insertIndex steps:(NSMutableArray *)targetSteps {
     if (!targetSteps) return;
     NSArray<FlowStepType *> *all = [FlowScript allStepTypes];
     if (all.count == 0) return;
@@ -2303,7 +2498,7 @@ static void fwFetchLatestVersion(NSUInteger index, void (^completion)(NSString *
                     FlowWindow *strongSelf = weakSelf;
                     if (!strongSelf) return;
                     [strongSelf dismissSubAnimated:NO];
-                    [strongSelf addStepOfKind:kind toSteps:targetSteps];
+                    [strongSelf addStepOfKind:kind toSteps:targetSteps atIndex:insertIndex];
                 }] forControlEvents:UIControlEventTouchUpInside];
                 [content addSubview:cell];
             }
@@ -2860,6 +3055,15 @@ static UInt8 *fwRawBuffer(NSString *text, NSMutableData **outKeepAlive)
         } else {
             result = [NSString stringWithFormat:@"在 (%.0f, %.0f) 找到模板 %.0f×%.0f（得分 %.3f）→ 成立 ✓",
                       rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, best];
+            // 单步调试也走脚本里的行为：识别成功就点图片中心
+            if (FlowImageClicksWhenFound(step)) {
+                CGPoint center = ZXIndicatorPointFromFramePoint(
+                    CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)));
+                fwSendTouch(TOUCH_DOWN, center.x, center.y);
+                ZXStepRunWait(0.02);
+                fwSendTouch(TOUCH_UP, center.x, center.y);
+                result = [result stringByAppendingFormat:@"\n已点击 (%.0f, %.0f)", center.x, center.y];
+            }
         }
     } else if ([kind isEqualToString:kFlowOCR]) {
         NSInteger x = 0, y = 0, w = 0, h = 0;
@@ -3125,58 +3329,19 @@ static UInt8 *fwRawBuffer(NSString *text, NSMutableData **outKeepAlive)
             }
         }
 
-        // ---- 新建步骤默认值：改的是「以后新建的步骤」，已有步骤一律不动 ----
+        // ---- 新建步骤默认值：已经挪到 App 里统一改（所有脚本共用），这里只留一句指路 ----
         y += 6;
-        y = [strongSelf subAddSection:@"新建步骤默认值（只对之后新建的步骤生效）" width:w y:y];
-
-        void (^setDefault)(NSString *, NSString *, id) = ^(NSString *kind, NSString *key, id value) {
-            FlowWindow *s = weakSelf;
-            if (!s) return;
-            NSMutableDictionary *all = s->_flow[@"StepDefaults"];
-            if (![all isKindOfClass:[NSMutableDictionary class]]) {
-                all = [NSMutableDictionary dictionary];
-                s->_flow[@"StepDefaults"] = all;
-            }
-            NSMutableDictionary *kindDefaults = all[kind];
-            if (![kindDefaults isKindOfClass:[NSMutableDictionary class]]) {
-                kindDefaults = [NSMutableDictionary dictionary];
-                all[kind] = kindDefaults;
-            }
-            kindDefaults[key] = value;
-            [s autosave];
-        };
-
-        for (FlowStepType *type in [FlowScript allStepTypes]) {
-            NSDictionary *kindDefaults = strongSelf->_flow[@"StepDefaults"][type.kind];
-            NSDictionary *savedDefaults = [kindDefaults isKindOfClass:[NSDictionary class]] ? kindDefaults : nil;
-            y += 2;
-            y = [strongSelf subAddSection:type.title width:w y:y];
-            for (FlowFieldSpec *spec in type.fields) {
-                id current = savedDefaults[spec.key] ?: [FlowScript valueFromText:spec.defaultValue integer:spec.integer numeric:spec.numeric];
-                UIView *row = nil;
-                if (spec.choiceTitles.count > 0) {
-                    NSArray<NSString *> *values = (spec.choiceValues.count == spec.choiceTitles.count)
-                        ? spec.choiceValues : spec.choiceTitles;
-                    NSInteger selected = (NSInteger)[values indexOfObject:current];
-                    if (selected == NSNotFound) selected = 0;
-                    NSString *key = spec.key;
-                    NSString *kind = type.kind;
-                    row = [strongSelf makeChoiceRow:spec.title titles:spec.choiceTitles selected:selected width:w
-                                          onChange:^(NSInteger idx) { setDefault(kind, key, values[idx]); }];
-                } else {
-                    NSString *key = spec.key;
-                    NSString *kind = type.kind;
-                    BOOL integer = spec.integer;
-                    BOOL numeric = spec.numeric;
-                    row = [strongSelf makeValueRow:spec.title value:current integer:integer stepper:spec.numeric
-                                         stepValue:spec.stepperStep width:w
-                                         onChange:^(NSString *text) {
-                                             setDefault(kind, key, [FlowScript valueFromText:text integer:integer numeric:numeric]);
-                                         }];
-                }
-                y = [strongSelf subAddRow:row y:y];
-            }
-        }
+        y = [strongSelf subAddSection:@"新建步骤默认值" width:w y:y];
+        UILabel *defaultsHint = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, w - 16, 10)];
+        defaultsHint.text = @"在 App 的「设置 → 新建步骤默认值」里改，所有脚本共用一套。改完只影响之后新建的步骤，已有步骤不动。";
+        defaultsHint.font = [UIFont systemFontOfSize:12];
+        defaultsHint.textColor = ZXPalette(ZXPalSub);
+        defaultsHint.numberOfLines = 0;
+        CGRect defaultsRect = [defaultsHint.text boundingRectWithSize:CGSizeMake(w - 16, CGFLOAT_MAX)
+                                                             options:NSStringDrawingUsesLineFragmentOrigin
+                                                          attributes:@{ NSFontAttributeName: defaultsHint.font } context:nil];
+        defaultsHint.frame = CGRectMake(0, 0, w - 16, ceil(defaultsRect.size.height) + 4);
+        y = [strongSelf subAddRow:defaultsHint y:y];
 
         return y;
     }];

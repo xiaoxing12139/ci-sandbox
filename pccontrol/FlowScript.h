@@ -50,6 +50,8 @@ extern NSString * const kFlowShell;      // 执行命令
 extern BOOL FlowStepSupportsArea(NSDictionary *step);
 /// 识别范围：@"full" 全屏 / @"area" 自定义区域；按 AreaMode 判断，没存时按坐标判断（全 0 算全屏）
 extern NSString * FlowAreaModeForStep(NSDictionary *step);
+/// 识图步骤：找到之后要不要顺手点一下图片中心（缺省 YES）
+extern BOOL FlowImageClicksWhenFound(NSDictionary *step);
 
 /// 在弹窗里追加的「从屏幕取…」动作
 typedef NS_ENUM(NSInteger, FlowPickMode) {
@@ -103,7 +105,9 @@ typedef NS_ENUM(NSInteger, FlowPickMode) {
 
 + (NSMutableDictionary *)newStepOfKind:(NSString *)kind;
 /// 深拷贝一步（含成立/不成立分支，全部转成可变），用于「复制到下方」
-+ (NSMutableDictionary *)mutableStepFromStep:(NSDictionary *)step;
++ (NSMutableDictionary *)mutableStepFromStep:(NSDictionary *step);
+/// 同上去掉身份字段（UID / 框选画面方向）：复制出来的是另一步，不能共用同一张截图
++ (NSMutableDictionary *)duplicateStepFromStep:(NSDictionary *)step;
 
 /// 编辑弹窗里拿到的是字符串，这里按字段类型转成 plist 里该存的值：
 /// integer / numeric 的字段转成数字，其余（文字、号码、颜色、URL…）原样存字符串
@@ -117,6 +121,9 @@ typedef NS_ENUM(NSInteger, FlowPickMode) {
 + (nullable NSString *)detailForStep:(NSDictionary *)step;
 /// 输入步骤实际生效的方式（text / clipboard）
 + (NSString *)pasteModeForStep:(NSDictionary *)step;
+
+/// 新建步骤默认值用到的字段表（给 App 的设置页渲染，JSON 可直接序列化）
++ (NSDictionary *)stepDefaultsMetadata;
 
 + (NSMutableDictionary *)emptyFlow;
 + (nullable NSMutableDictionary *)loadFlowFromBundle:(NSString *)bundlePath;

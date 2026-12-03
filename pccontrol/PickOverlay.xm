@@ -18,6 +18,8 @@ NSString * const kPickEnd = @"end";
 NSString * const kPickRect = @"rect";
 NSString * const kPickHex = @"hex";
 NSString * const kPickTemplate = @"template";
+NSString * const kPickFrame = @"frame";
+NSString * const kPickFrameOrientation = @"frame_orientation";
 
 #define PK_RING_R     15.0f     // 选择器圆环半径
 #define PK_GRAB_R     160.0f    // 手指落点离选择器多近算「抓住它」，再远就当成点空白
@@ -504,6 +506,10 @@ static PickOverlay *_pkShared = nil;
     CGPoint   _restoreEnd;
     BOOL      _hasRestoreStart;
     BOOL      _hasRestoreEnd;
+
+    // 上次编辑留下的冻帧：有就铺它，不再现抓一帧
+    UIImage  *_restoreFrame;
+    NSInteger _restoreOrientation;
 }
 
 + (instancetype)shared {
@@ -526,9 +532,23 @@ static PickOverlay *_pkShared = nil;
              completion:(void (^)(NSDictionary *))completion
                  cancel:(void (^)(void))cancel
 {
+    [self presentWithMode:mode initialStart:start hasStart:hasStart initialEnd:end hasEnd:hasEnd
+            restoredFrame:nil restoredOrientation:0 completion:completion cancel:cancel];
+}
+
++ (void)presentWithMode:(FlowPickMode)mode
+           initialStart:(CGPoint)start hasStart:(BOOL)hasStart
+             initialEnd:(CGPoint)end hasEnd:(BOOL)hasEnd
+          restoredFrame:(UIImage *)frame
+   restoredOrientation:(NSInteger)orientation
+             completion:(void (^)(NSDictionary *))completion
+                 cancel:(void (^)(void))cancel
+{
     ZXSafeMainAsync(^{
         [[self shared] presentMode:mode initialStart:start hasStart:hasStart
-                        initialEnd:end hasEnd:hasEnd completion:completion cancel:cancel];
+                        initialEnd:end hasEnd:hasEnd
+                     restoredFrame:frame restoredOrientation:orientation
+                        completion:completion cancel:cancel];
     });
 }
 
@@ -577,6 +597,8 @@ static PickOverlay *_pkShared = nil;
 - (void)presentMode:(FlowPickMode)mode
        initialStart:(CGPoint)start hasStart:(BOOL)hasStart
          initialEnd:(CGPoint)end hasEnd:(BOOL)hasEnd
+      restoredFrame:(UIImage *)frame
+restoredOrientation:(NSInteger)orientation
          completion:(void (^)(NSDictionary *))completion
              cancel:(void (^)(void))cancel
 {
@@ -587,6 +609,8 @@ static PickOverlay *_pkShared = nil;
     _hasRestoreStart = hasStart;
     _restoreEnd = end;
     _hasRestoreEnd = hasEnd;
+    _restoreFrame = frame;
+    _restoreOrientation = orientation;
     _completion = [completion copy];
     _cancelHandler = [cancel copy];
     _hasRect = NO;
@@ -613,8 +637,16 @@ static PickOverlay *_pkShared = nil;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.13 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         PickOverlay *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf->_window) return;
-        [Screen invalidateFrame];
-        if (![strongSelf captureFreezeFrame]) {
+        // 上次编辑存下的画面：直接铺它。这时候不抓屏 —— 用户要的是「我上次框的那一屏」，
+        // 现抓一帧画面早跑掉了，选区也就对不上。
+        BOOL ok = NO;
+        if (strongSelf->_restoreFrame) {
+            ok = [strongSelf adoptRestoredFrame];
+        } else {
+            [Screen invalidateFrame];
+            ok = [strongSelf captureFreezeFrame];
+        }
+        if (!ok) {
             [strongSelf teardown];
             showAlertBox(@"错误", @"抓屏失败，取点打不开，请重试。", 2);
             if (cancel) cancel();
@@ -1443,6 +1475,23 @@ static PickOverlay *_pkShared = nil;
     return YES;
 }
 
+// 铺上次存下的冻帧：和抓屏后的收尾完全一样，只是图不是新抓的
+- (BOOL)adoptRestoredFrame {
+    if (!_restoreFrame) return NO;
+    _rawFrame = _restoreFrame;
+    _orientation = _restoreOrientation;
+    _shownFrame = [self rotatedImage:_rawFrame orientation:_orientation];
+    if (!_shownFrame) _shownFrame = _rawFrame;
+
+    free(_pixels);
+    _pixels = PKCopyPixels(_rawFrame, &_pixelW, &_pixelH, &_pixelStride);
+    if (!_pixels) return NO;
+
+    _freezeView.image = _shownFrame;
+    [_mag setSourceImage:_shownFrame.CGImage];
+    return YES;
+}
+
 // 取一份 BGRA 像素副本：冻了屏之后取色 / 放大预览都得读这张不变的图
 static UInt8 *PKCopyPixels(UIImage *image, size_t *outW, size_t *outH, size_t *outStride)
 {
@@ -1614,6 +1663,11 @@ static UInt8 *PKCopyPixels(UIImage *image, size_t *outW, size_t *outH, size_t *o
             }
             result[kPickTemplate] = name;
         }
+        // 把这一屏带回去存起来：下次再进编辑铺同一张画面，选区才有意义
+        if (_rawFrame) {
+            result[kPickFrame] = _rawFrame;
+            result[kPickFrameOrientation] = @(_orientation);
+        }
     } else {
         CGPoint a = [self indicatorFromView:(_mode == FlowPickModePath ? _start : _crosshair)];
         CGPoint b = [self indicatorFromView:(_mode == FlowPickModePath ? _end : _crosshair)];
@@ -1651,6 +1705,7 @@ static UInt8 *PKCopyPixels(UIImage *image, size_t *outW, size_t *outH, size_t *o
     _root = nil;
     _canvas = nil;
     _freezeView = nil;
+    _restoreFrame = nil;
     _catcher = nil;
     _panel = nil;
     _header = nil;

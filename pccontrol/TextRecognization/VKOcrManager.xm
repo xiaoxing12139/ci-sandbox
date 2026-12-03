@@ -8,8 +8,9 @@
 #import <unistd.h>
 #import <errno.h>
 #import <stdlib.h>
+#import <math.h>
 
-static BOOL sVisionUnavailable = NO;
+#define ZX_OCR_CONFIG_PATH @"/var/mobile/Library/ZXTouch/config/tweak/config.plist"
 
 static CIContext *ZXOcrCIContext(void)
 {
@@ -21,7 +22,45 @@ static CIContext *ZXOcrCIContext(void)
     return ctx;
 }
 
-static NSArray *ZXRunnerRequest(NSDictionary *command, NSString **errorText)
+static void ZXOcrDebugLog(NSString *text)
+{
+    NSString *folder = @"/var/mobile/Library/ZXTouch";
+    NSString *path = [folder stringByAppendingPathComponent:@"ocr.log"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path])
+    {
+        [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    [handle seekToEndOfFile];
+
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"MM-dd HH:mm:ss ";
+    NSString *line = [NSString stringWithFormat:@"%@%@\n", [fmt stringFromDate:[NSDate date]], text];
+    [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [handle closeFile];
+}
+
+#pragma mark - 引擎选择（配置文件，不给默认以外的任何猜测）
+
+NSString *ZXOcrEngineKey(void)
+{
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:ZX_OCR_CONFIG_PATH];
+    id value = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"ocr_engine"] : nil;
+    NSString *key = [value isKindOfClass:[NSString class]] ? [value lowercaseString] : @"";
+    if ([key isEqualToString:ZX_OCR_ENGINE_TESSERACT]) return ZX_OCR_ENGINE_TESSERACT;
+    return ZX_OCR_ENGINE_VISION;
+}
+
+NSString *ZXOcrEngineName(NSString *key)
+{
+    if ([key isEqualToString:ZX_OCR_ENGINE_TESSERACT]) return @"Tesseract（离线）";
+    return @"系统 Vision";
+}
+
+#pragma mark - zxrunner 通信
+
+static NSArray *ZXRunnerRequestWithTimeout(NSDictionary *command, NSTimeInterval timeout, NSString **errorText)
 {
     if (errorText) *errorText = nil;
 
@@ -38,7 +77,7 @@ static NSArray *ZXRunnerRequest(NSDictionary *command, NSString **errorText)
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
     {
         close(fd);
-        if (errorText) *errorText = @"无法连接 zxrunner 守护进程，请重启设备后重试";
+        if (errorText) *errorText = @"无法连接 zxrunner 守护进程（重启设备后重试）";
         return nil;
     }
 
@@ -70,7 +109,7 @@ static NSArray *ZXRunnerRequest(NSDictionary *command, NSString **errorText)
 
     NSMutableArray *responses = [NSMutableArray array];
     NSMutableData *pending = [NSMutableData data];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
     BOOL finished = NO;
 
     char buf[4096];
@@ -143,47 +182,51 @@ static NSArray *ZXRunnerRequest(NSDictionary *command, NSString **errorText)
     return responses;
 }
 
-static void ZXOcrDebugLog(NSString *text)
+NSDictionary *ZXOcrTesseractStatus(void)
 {
-    NSString *folder = @"/var/mobile/Library/ZXTouch";
-    NSString *path = [folder stringByAppendingPathComponent:@"ocr.log"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path])
+    NSString *error = nil;
+    NSArray *responses = ZXRunnerRequestWithTimeout(@{ @"cmd": @"ocr_status" }, 6.0, &error);
+    if (!responses)
     {
-        [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+        return @{ @"available": @NO,
+                  @"error": error.length ? error : @"守护进程没有返回状态" };
     }
-    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-    [handle seekToEndOfFile];
-    [handle writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
-    [handle closeFile];
+    for (NSDictionary *resp in responses)
+    {
+        if ([resp[@"type"] isEqualToString:@"status"]) return resp;
+    }
+    return @{ @"available": @NO, @"error": @"守护进程返回格式不认识" };
 }
 
+#pragma mark - VKOcrManager
 
 @interface VKOcrManager ()
 - (NSString *)recognizeWithVision:(NSError **)error;
 - (NSString *)recognizeWithTesseract:(NSError **)error;
 - (NSString *)tesseractLanguages;
+- (void)prepareVisionRequest;
 @end
-
 
 @implementation VKOcrManager
 {
     BOOL inProgress;
 
-    VNRequest* requestResult;
-    NSError* errorResult;
+    VNRequest *requestResult;
+    NSError *errorResult;
 
-    VNImageRequestHandler* requestHandler;
-    VNRecognizeTextRequest* request;
+    VNImageRequestHandler *requestHandler;
+    VNRecognizeTextRequest *request;
 
-    CIImage *img;
-    CIImage *sourceImage;
-    CGRect recognizeRect;
-    CGRect sourceRect;
+    CIImage *sourceImage;      // 已按方向转正的全屏图
+    CIImage *workingImage;     // 裁出选区 + 缩放后的图（给 Vision 用）
+    CGRect sourceRect;         // 选区，源图左上角坐标
+    CGFloat workingScale;      // workingImage 相对源图选区的缩放
+    CGSize workingSize;
+
     NSArray *requestedLanguages;
-    CGFloat imageScale;
+    float requestedMinimumHeight;
+    BOOL didPrepareVision;
 }
-
 
 - (id)initWithCIImage:(CIImage*)image area:(CGRect)aarea orientation:(int)orientation {
     self = [super init];
@@ -207,81 +250,37 @@ static void ZXOcrDebugLog(NSString *text)
 
         sourceImage = image;
 
-        CGRect rawArea = aarea;
+        CGRect area = aarea;
         CGFloat sourceWidth = sourceImage.extent.size.width;
         CGFloat sourceHeight = sourceImage.extent.size.height;
-        if (rawArea.origin.x == 0 && rawArea.origin.y == 0 &&
-            rawArea.size.width == 0 && rawArea.size.height == 0)
+        if (area.size.width <= 0 || area.size.height <= 0)
         {
-            rawArea = CGRectMake(0, 0, sourceWidth, sourceHeight);
+            area = CGRectMake(0, 0, sourceWidth, sourceHeight);
         }
-        if (rawArea.origin.x + rawArea.size.width > sourceWidth)
-        {
-            rawArea.size.width = sourceWidth - rawArea.origin.x;
-        }
-        if (rawArea.origin.y + rawArea.size.height > sourceHeight)
-        {
-            rawArea.size.height = sourceHeight - rawArea.origin.y;
-        }
-        sourceRect = rawArea;
+        // 夹到画面内，避免越界裁出空图
+        if (area.origin.x < 0) area.origin.x = 0;
+        if (area.origin.y < 0) area.origin.y = 0;
+        if (area.origin.x > sourceWidth - 1) area.origin.x = MAX(sourceWidth - 1, 0);
+        if (area.origin.y > sourceHeight - 1) area.origin.y = MAX(sourceHeight - 1, 0);
+        area.size.width = MIN(area.size.width, sourceWidth - area.origin.x);
+        area.size.height = MIN(area.size.height, sourceHeight - area.origin.y);
+        if (area.size.width < 1) area.size.width = sourceWidth - area.origin.x;
+        if (area.size.height < 1) area.size.height = sourceHeight - area.origin.y;
+        sourceRect = area;
 
-        CGFloat scale = 1.0;
-        CGFloat longSide = MAX(image.extent.size.width, image.extent.size.height);
-        if (longSide > 1600.0)
-        {
-            scale = 1600.0 / longSide;
-            image = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
-        }
-        imageScale = scale;
-        if (scale != 1.0)
-        {
-            aarea = CGRectMake(aarea.origin.x * scale, aarea.origin.y * scale,
-                               aarea.size.width * scale, aarea.size.height * scale);
-        }
+        workingScale = 1.0;
+        workingSize = area.size;
+        workingImage = nil;
+        didPrepareVision = NO;
 
-        img = image;
+        requestedMinimumHeight = 0;
+        requestedLanguages = nil;
 
-        CGFloat imageWidth = image.extent.size.width;
-        CGFloat imageHeight = image.extent.size.height;
-
-
-
-        // check whether width/height is too large
-        if (aarea.size.width + aarea.origin.x > imageWidth)
-        {
-            aarea.size.width = imageWidth - aarea.origin.x;
-        }
-        if (aarea.size.height + aarea.origin.y > imageHeight)
-        {
-            aarea.size.height = imageHeight - aarea.origin.y;
-        }
-        if (aarea.size.width == 0)
-        {
-            aarea.size.width = imageWidth - aarea.origin.x;
-        }
-        if (aarea.size.height == 0)
-        {
-            aarea.size.height = imageHeight - aarea.origin.y;
-        }
-
-        recognizeRect = aarea;
-
-        if (aarea.origin.x != 0 || aarea.origin.y != 0 || aarea.size.width != 0 || aarea.size.height != 0)
-        {
-            CGFloat y = imageHeight - aarea.origin.y - aarea.size.height;
-            requestHandler = [[VNImageRequestHandler alloc] initWithCIImage:[image imageByCroppingToRect:CGRectMake(aarea.origin.x, y, aarea.size.width, aarea.size.height)] options:nil];
-        }
-        else
-        {
-            requestHandler = [[VNImageRequestHandler alloc] initWithCIImage:image options:nil];
-        }
-
-        request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *request, NSError *error){
-            requestResult = request;
+        request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *r, NSError *error){
+            requestResult = r;
             errorResult = error;
         }];
-
-        request.usesCPUOnly = YES;
+        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
 
         // may cause crash
         if (SYSTEM_VERSION_LESS_THAN(@"14.0"))
@@ -312,50 +311,167 @@ static void ZXOcrDebugLog(NSString *text)
 }
 
 /*
-Return the string from a area
+先裁剪、再缩放。旧版反着来（整屏缩到 1600 长边再裁），用户框选的小字先被缩掉一半，
+12pt 中文从 36px 变成 24px，正好掉到识别能力的临界值以下 —— 这是「框一小块就识别不出来」
+的主要原因之一。
 */
-- (NSString*)recognize:(NSError**)error{
+- (void)prepareVisionRequest
+{
+    if (didPrepareVision) return;
+    didPrepareVision = YES;
+
+    if (!sourceImage || sourceRect.size.width < 1 || sourceRect.size.height < 1)
+    {
+        workingImage = nil;
+        return;
+    }
+
+    CGFloat w = sourceRect.size.width;
+    CGFloat h = sourceRect.size.height;
+    CGFloat sourceHeight = sourceImage.extent.size.height;
+
+    // CIImage 原点在左下，选区用左上角坐标描述
+    CGFloat cropY = sourceHeight - sourceRect.origin.y - h;
+    CIImage *cropped = [sourceImage imageByCroppingToRect:CGRectMake(sourceRect.origin.x, cropY, w, h)];
+    cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeTranslation(-sourceRect.origin.x, -cropY)];
+
+    CGFloat longSide = MAX(w, h);
+    CGFloat scale = 1.0;
+    if (longSide > 1600.0)
+    {
+        scale = 1600.0 / longSide;      // 整屏识别时压一下，省内存和时间
+    }
+    else if (longSide > 0 && longSide < 240.0)
+    {
+        scale = 2.0;                    // 小块放大，小字更容易被框出来
+    }
+    if (scale != 1.0)
+    {
+        cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    }
+
+    workingScale = scale;
+    workingSize = CGSizeMake(w * scale, h * scale);
+    workingImage = cropped;
+    requestHandler = [[VNImageRequestHandler alloc] initWithCIImage:cropped options:nil];
+}
+
+- (void)setMinimumHeight:(float)height
+{
+    requestedMinimumHeight = height;
+}
+
+- (void)setLanguages:(NSArray*)languages
+{
+    requestedLanguages = [languages copy];
+}
+
+- (void)setCustomWords:(NSArray*)customWords
+{
+    request.customWords = customWords;
+}
+
+- (void)setRecognitionLevel:(VNRequestTextRecognitionLevel)level
+{
+    request.recognitionLevel = level;
+}
+
+- (void)setCorrection:(BOOL)correct
+{
+    request.usesLanguageCorrection = correct;
+}
+
+- (NSString*)recognize:(NSError**)error
+{
     if (inProgress)
     {
-        NSLog(@"com.zjx.springboard: cannot start recognize text from this instance: %@ because another task is running.", self);
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"-1;;无法从此实例启动文字识别：%@，因为已有另一个识别任务正在运行。\r\n", self]}];
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;上一次文字识别还没结束，请稍后再试\r\n"}];
         return nil;
     }
-    inProgress = true;
+    inProgress = YES;
 
+    NSString *engine = ZXOcrEngineKey();
     NSString *text = nil;
-    if (!sVisionUnavailable)
+    NSError *engineError = nil;
+
+    @try
     {
-        NSError *visionError = nil;
-        text = [self recognizeWithVision:&visionError];
-        if (text == nil)
+        if ([engine isEqualToString:ZX_OCR_ENGINE_TESSERACT])
         {
-            if (visionError) sVisionUnavailable = YES;
-            NSLog(@"com.zjx.springboard: system ocr unavailable, falling back to tesseract. %@", visionError);
-            ZXOcrDebugLog([NSString stringWithFormat:@"vision unavailable: %@\n", visionError]);
+            text = [self recognizeWithTesseract:&engineError];
+        }
+        else
+        {
+            text = [self recognizeWithVision:&engineError];
         }
     }
+    @catch (NSException *e)
+    {
+        text = nil;
+        engineError = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                      userInfo:@{NSLocalizedDescriptionKey:
+                                                     [NSString stringWithFormat:@"-1;;文字识别引擎（%@）抛出异常：%@\r\n",
+                                                      ZXOcrEngineName(engine), e.reason ?: e.name]}];
+    }
+
+    ZXOcrDebugLog([NSString stringWithFormat:@"engine=%@ ok=%d err=%@", engine, text != nil, engineError]);
 
     if (text == nil)
     {
-        text = [self recognizeWithTesseract:error];
+        NSString *detail = engineError.localizedDescription;
+        if (detail.length == 0)
+        {
+            detail = [NSString stringWithFormat:@"-1;;文字识别（%@）没有返回结果\r\n", ZXOcrEngineName(engine)];
+        }
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey: detail}];
     }
 
-    inProgress = false;
+    inProgress = NO;
     return text;
 }
 
-- (NSString*)recognizeWithVision:(NSError**)error{
+#pragma mark 系统 Vision
+
+- (NSArray *)supportedLanguagesForRevision:(NSUInteger)revision level:(VNRequestTextRecognitionLevel)level
+{
     NSError *err = nil;
+    NSArray *langs = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:level
+                                                                                         revision:revision
+                                                                                            error:&err];
+    if (err) ZXOcrDebugLog([NSString stringWithFormat:@"vision langs rev=%d err=%@", (int)revision, err]);
+    return [langs isKindOfClass:[NSArray class]] ? langs : nil;
+}
+
+- (NSString*)recognizeWithVision:(NSError**)error
+{
+    Class requestClass = NSClassFromString(@"VNRecognizeTextRequest");
+    if (!requestClass)
+    {
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;本机系统没有 Vision 文字识别（iOS 13 以下不支持），请在设置里改用 Tesseract\r\n"}];
+        return nil;
+    }
+
+    [self prepareVisionRequest];
+    if (!workingImage)
+    {
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（系统 Vision）失败：无法获取屏幕图像\r\n"}];
+        return nil;
+    }
+
     NSMutableArray<NSNumber *> *revisions = [NSMutableArray array];
     for (NSNumber *rev in @[@(request.revision), @2, @1])
     {
         if (![revisions containsObject:rev]) [revisions addObject:rev];
     }
 
+    NSError *err = nil;
+
     for (NSNumber *rev in revisions)
     {
-        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         @try
         {
             request.revision = (NSUInteger)[rev integerValue];
@@ -364,78 +480,105 @@ Return the string from a area
         {
             continue;
         }
-        if (requestedLanguages.count)
+
+        // 只请求这一版真的支持的语种，避免「选了日文 → performRequests 报错」
+        NSArray *supported = [self supportedLanguagesForRevision:request.revision level:request.recognitionLevel];
+        NSMutableArray *usable = [NSMutableArray array];
+        for (NSString *language in requestedLanguages)
+        {
+            BOOL hit = NO;
+            for (NSString *s in supported)
+            {
+                if ([s caseInsensitiveCompare:language] == NSOrderedSame) { hit = YES; break; }
+            }
+            if (hit) [usable addObject:language];
+        }
+        if (usable.count)
         {
             if ([request respondsToSelector:NSSelectorFromString(@"setAutomaticallyDetectsLanguage:")])
             {
                 [request setValue:@NO forKey:@"automaticallyDetectsLanguage"];
             }
-            request.recognitionLanguages = requestedLanguages;
+            request.recognitionLanguages = usable;
         }
-        NSLog(@"com.zjx.springboard: ocr rev=%d level=%d langs=%@", (int)request.revision, (int)request.recognitionLevel, request.recognitionLanguages);
+        else if (supported.count)
+        {
+            // 用户选的语言这一版不支持（比如旧系统的日文/韩文），退回中文，
+            // 别让「不认识的语言」把整个请求搞成失败。
+            for (NSString *s in supported)
+            {
+                if ([s hasPrefix:@"zh"]) { request.recognitionLanguages = @[s]; break; }
+            }
+        }
+        if (requestedMinimumHeight > 0 && requestedMinimumHeight < 1.0f)
+        {
+            request.minimumTextHeight = requestedMinimumHeight;
+        }
+
         id autoValue = [request respondsToSelector:NSSelectorFromString(@"automaticallyDetectsLanguage")]
                            ? [request valueForKey:@"automaticallyDetectsLanguage"] : @"n/a";
-        ZXOcrDebugLog([NSString stringWithFormat:@"before rev=%d level=%d minH=%.4f auto=%@ langs=%@\n",
+        ZXOcrDebugLog([NSString stringWithFormat:@"vision before rev=%d level=%d minH=%.4f auto=%@ langs=%@ area=%@",
                        (int)request.revision, (int)request.recognitionLevel, request.minimumTextHeight,
-                       autoValue, request.recognitionLanguages]);
+                       autoValue, request.recognitionLanguages, NSStringFromCGRect(sourceRect)]);
 
         requestResult = nil;
         err = nil;
         [requestHandler performRequests:@[request] error:&err];
-        ZXOcrDebugLog([NSString stringWithFormat:@"after err=%@ rev=%d langs=%@ count=%d\n",
-                       err, (int)request.revision, request.recognitionLanguages,
-                       (int)requestResult.results.count]);
+
+        ZXOcrDebugLog([NSString stringWithFormat:@"vision after err=%@ rev=%d count=%d",
+                       err, (int)request.revision, (int)requestResult.results.count]);
 
         if (!err) break;
-        NSLog(@"com.zjx.springboard: accurate ocr revision %d failed. %@", (int)[rev integerValue], err);
+        NSLog(@"com.zjx.springboard: ocr revision %d failed. %@", (int)[rev integerValue], err);
     }
 
     if (err)
     {
-        NSLog(@"com.zjx.springboard: accurate ocr failed on every revision, skip fast level. %@", err);
-        ZXOcrDebugLog([NSString stringWithFormat:@"accurate failed all revisions: %@\n", err]);
-    }
-
-    if (err)
-    {
-        NSLog(@"com.zjx.springboard: error happened while performing ocr. %@", err);
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"-1;;执行文字识别（OCR）时出错，错误信息：%@\r\n", err]}];
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                           [NSString stringWithFormat:@"-1;;系统 Vision 识别失败：%@（可在设置 → 文字识别引擎 改用 Tesseract）\r\n", err.localizedDescription]}];
         return nil;
     }
-    
+
     NSMutableArray<NSString*>* stringList = [[NSMutableArray alloc] init];
+    CGFloat invScale = workingScale > 0 ? (1.0 / workingScale) : 1.0;
 
     for (VNRecognizedTextObservation* i in requestResult.results)
     {
-        VNRecognizedText* text = [i topCandidates:1][0];
+        NSArray *candidates = [i topCandidates:1];
+        if (candidates.count == 0) continue;
+        VNRecognizedText* text = candidates[0];
         NSString* textString = [text string];
+        if (textString.length == 0) continue;
 
-        VNRectangleObservation* boundingBox = [text boundingBoxForRange:NSMakeRange(0, [textString length]) error:nil];
+        VNRectangleObservation* box = [text boundingBoxForRange:NSMakeRange(0, [textString length]) error:nil];
+        if (!box) continue;
 
-        float invScale = (imageScale > 0) ? (1.0f / imageScale) : 1.0f;
-        float rectWidth = (boundingBox.topRight.x - boundingBox.topLeft.x) * recognizeRect.size.width * invScale;
-        float rectHeight = abs(boundingBox.topLeft.y - boundingBox.bottomLeft.y) * recognizeRect.size.height * invScale;
-        float rectx = (boundingBox.topLeft.x * recognizeRect.size.width + recognizeRect.origin.x) * invScale;
-        float recty = ((1 - boundingBox.topLeft.y) * recognizeRect.size.height + recognizeRect.origin.y) * invScale;
+        float rectWidth = (box.topRight.x - box.topLeft.x) * workingSize.width * invScale;
+        float rectHeight = fabs(box.topLeft.y - box.bottomLeft.y) * workingSize.height * invScale;
+        float rectx = sourceRect.origin.x + box.topLeft.x * workingSize.width * invScale;
+        float recty = sourceRect.origin.y + (1 - box.topLeft.y) * workingSize.height * invScale;
 
-        NSString* outputString = [NSString stringWithFormat:@"%@,,%d,,%d,,%d,,%d", textString, (int)rectx, (int)recty, (int)rectWidth, (int)rectHeight];
-
+        NSString* outputString = [NSString stringWithFormat:@"%@,,%d,,%d,,%d,,%d",
+                                  textString, (int)lroundf(rectx), (int)lroundf(recty),
+                                  (int)lroundf(rectWidth), (int)lroundf(rectHeight)];
         [stringList addObject:outputString];
     }
 
     return [stringList componentsJoinedByString:@";;"];
 }
 
+#pragma mark Tesseract
+
 - (NSString *)tesseractLanguages
 {
-    if (requestedLanguages.count == 0) return @"chi_sim+eng";
-
     NSMutableArray *mapped = [NSMutableArray array];
     for (NSString *language in requestedLanguages)
     {
-        NSString *lower = language.lowercaseString;
+        NSString *lower = [language lowercaseString];
         NSString *code = nil;
-        if ([lower hasPrefix:@"zh"]) code = @"chi_sim";
+        if ([lower hasPrefix:@"zh-hant"] || [lower hasPrefix:@"zh-tw"] || [lower hasPrefix:@"zh-hk"]) code = @"chi_tra";
+        else if ([lower hasPrefix:@"zh"]) code = @"chi_sim";
         else if ([lower hasPrefix:@"en"]) code = @"eng";
         else if ([lower hasPrefix:@"ja"]) code = @"jpn";
         else if ([lower hasPrefix:@"ko"]) code = @"kor";
@@ -447,8 +590,9 @@ Return the string from a area
         else if ([lower hasPrefix:@"pt"]) code = @"por";
         if (code && ![mapped containsObject:code]) [mapped addObject:code];
     }
+    // 不硬塞 eng：包里只有 chi_sim 时「chi_sim+eng」会让初始化直接失败。
+    // 语言数据是否真的存在由 zxrunner 过滤，这里只给出偏好。
     if (mapped.count == 0) [mapped addObject:@"chi_sim"];
-    if (![mapped containsObject:@"eng"]) [mapped addObject:@"eng"];
     return [mapped componentsJoinedByString:@"+"];
 }
 
@@ -456,7 +600,8 @@ Return the string from a area
 {
     if (!sourceImage)
     {
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（OCR）失败：无法获取屏幕图像。\r\n"}];
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：无法获取屏幕图像\r\n"}];
         return nil;
     }
 
@@ -467,51 +612,60 @@ Return the string from a area
     NSString *imagePath = [folder stringByAppendingPathComponent:[tag stringByAppendingString:@".png"]];
 
     CGRect area = sourceRect;
-    CGFloat upscale = (area.size.height > 0 && area.size.height <= 50.0) ? 2.0 : 1.0;
-
-    CGFloat sourceHeight = sourceImage.extent.size.height;
-    CGRect cropRect = CGRectMake(area.origin.x, sourceHeight - area.origin.y - area.size.height,
-                                 area.size.width, area.size.height);
-    if (cropRect.size.width <= 0 || cropRect.size.height <= 0)
+    if (area.size.width <= 0 || area.size.height <= 0)
     {
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（OCR）失败：识别区域为空。\r\n"}];
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：识别区域为空\r\n"}];
         return nil;
     }
 
-    CIImage *cropped = [sourceImage imageByCroppingToRect:cropRect];
+    CGFloat sourceHeight = sourceImage.extent.size.height;
+    CGFloat cropY = sourceHeight - area.origin.y - area.size.height;
+    CIImage *cropped = [sourceImage imageByCroppingToRect:CGRectMake(area.origin.x, cropY, area.size.width, area.size.height)];
+
+    // 小字放大交给 tesseract，它对 8~15px 的字基本无能为力
+    CGFloat upscale = 1.0;
+    CGFloat shortSide = MIN(area.size.width, area.size.height);
+    if (shortSide < 60.0) upscale = 3.0;
+    else if (shortSide < 160.0) upscale = 2.0;
     if (upscale != 1.0)
     {
         cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeScale(upscale, upscale)];
     }
+
     CGImageRef cgImage = [ZXOcrCIContext() createCGImage:cropped fromRect:cropped.extent];
     if (!cgImage)
     {
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（OCR）失败：无法生成识别用图片。\r\n"}];
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：无法生成识别用图片\r\n"}];
         return nil;
     }
-    NSData *jpeg = UIImagePNGRepresentation([[UIImage alloc] initWithCGImage:cgImage]);
+    NSData *png = UIImagePNGRepresentation([[UIImage alloc] initWithCGImage:cgImage]);
     CGImageRelease(cgImage);
-    if (!jpeg || ![jpeg writeToFile:imagePath atomically:YES])
+    if (!png || ![png writeToFile:imagePath atomically:YES])
     {
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（OCR）失败：无法写入临时图片。\r\n"}];
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：无法写入临时图片\r\n"}];
         return nil;
     }
 
     NSString *execError = nil;
-    NSArray *responses = ZXRunnerRequest(@{
+    NSArray *responses = ZXRunnerRequestWithTimeout(@{
         @"cmd": @"ocr_tess",
         @"path": imagePath,
         @"langs": [self tesseractLanguages],
         @"psm": @6
-    }, &execError);
+    }, 30.0, &execError);
 
     [[NSFileManager defaultManager] removeItemAtPath:imagePath error:NULL];
 
     if (!responses)
     {
         NSString *reason = execError.length ? execError : @"未获得识别结果";
-        ZXOcrDebugLog([NSString stringWithFormat:@"tesseract failed reason=%@\n", reason]);
-        *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"-1;;文字识别（OCR）失败：%@\r\n", reason]}];
+        ZXOcrDebugLog([NSString stringWithFormat:@"tesseract failed reason=%@", reason]);
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                           [NSString stringWithFormat:@"-1;;文字识别（Tesseract）失败：%@（可在设置 → OCR 自检 里查看引擎状态）\r\n", reason]}];
         return nil;
     }
 
@@ -531,155 +685,178 @@ Return the string from a area
     return [result componentsJoinedByString:@";;"];
 }
 
-/*
-Return area that contain text
-*/
 - (NSArray*)areasOfText {
+    return nil;
+}
 
+#pragma mark 调试图
+
+- (void)drawRectangle:(CGRect)rect inContext:(CGContextRef)ctx withColor:(UIColor*)color {
+    CGContextSetStrokeColorWithColor(ctx, color.CGColor);
+    CGContextStrokeRect(ctx, rect);
 }
 
 - (void)outputDebugImage:(NSString*)imagePath error:(NSError**)error{
     inProgress = true;
 
-    NSError* err = nil;
-    UIImage* test = [self drawDebugOutputfromArray:requestResult.results error:&err];
-
-    if (err)
+    [self prepareVisionRequest];
+    if (!workingImage)
     {
-        NSLog(@"com.zjx.springboard: error while outputing debug image.");
+        inProgress = false;
         return;
     }
 
-    [[NSFileManager defaultManager] createDirectoryAtPath:[imagePath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-
-    [UIImageJPEGRepresentation(test, 0.7) writeToFile:imagePath atomically:true];
-    inProgress = false;
-
-    //[test writeJPEGRepresentationOfImage];
-}
-
-- (void)drawRectangle:(CGRect)rect inContext:(CGContextRef)ctx withColor:(UIColor*)color {
-    CGFloat width = rect.size.width;
-    CGFloat height = rect.size.height;
-    CGFloat x = rect.origin.x;
-    CGFloat y = rect.origin.y;
-
-    CGPoint topLeft = rect.origin;
-    CGPoint topRight = CGPointMake(x + width, y);
-    CGPoint bottomLeft = CGPointMake(x, y + height);
-    CGPoint bottomRight = CGPointMake(x + width, y + height);
-
-    CGContextSetStrokeColorWithColor(ctx, color.CGColor);
-
-    CGContextMoveToPoint(ctx, topLeft.x, topLeft.y);
-    CGContextAddLineToPoint(ctx, topRight.x, topRight.y);
-    CGContextAddLineToPoint(ctx, bottomRight.x, bottomRight.y);
-    CGContextAddLineToPoint(ctx, bottomLeft.x, bottomLeft.y);
-    CGContextAddLineToPoint(ctx, topLeft.x, topLeft.y);
-
-    CGContextDrawPath(ctx, kCGPathStroke);
-}
-
-
--(UIImage *)drawDebugOutputfromArray:(NSArray<VNRecognizedTextObservation*>*)arr error:(NSError**)error{
-    // reformat rect (don't know why there is size differnt here)
-    CGFloat scale = [Screen getScale];
-    CGRect screenBounds = [Screen getBounds];
-
-    UIImage* image = [[UIImage alloc] initWithCIImage:img];
-    
-    CGFloat imageAbsoluteWidth = image.size.width;
-    CGFloat imageAbsoluteHeight = image.size.height;
-
-    CGRect wholeImageRect = CGRectMake(0, 0, imageAbsoluteWidth, imageAbsoluteHeight);
-
-    // begin a graphics context of sufficient size
-    UIGraphicsBeginImageContextWithOptions(image.size, NO, 0); // CGSizeMake(imageAbsoluteWidth, imageAbsoluteHeight)
- 
-	// draw original image into the context
-	[image drawInRect:wholeImageRect];
- 
-	// get the context for CoreGraphics
-	CGContextRef ctx = UIGraphicsGetCurrentContext();
- 
-    // draw match rectangle
-    [self drawRectangle:recognizeRect inContext:ctx withColor:[UIColor redColor]];
-
-    [[UIColor redColor] setFill]; // set color
-    [[NSString stringWithFormat:@"Rect:(%d, %d, %d, %d)", (int)recognizeRect.origin.x, (int)recognizeRect.origin.y, (int)recognizeRect.size.width, (int)recognizeRect.size.height] drawInRect:CGRectIntegral(recognizeRect) withFont:[UIFont boldSystemFontOfSize:30]]; 
-
-    for (VNRecognizedTextObservation* i in arr)
+    UIImage *image = [[UIImage alloc] initWithCIImage:workingImage];
+    if (!image)
     {
-        VNRecognizedText* text = [i topCandidates:1][0];
-        NSString* textString = [text string];
-            
-        NSError *err = nil;
-        VNRectangleObservation* boundingBox = [text boundingBoxForRange:NSMakeRange(0, [textString length]) error:&err];
-
-        if (err)
-        {
-            NSLog(@"com.zjx.springboard: unable to output debug image for text recognization. Error: %@", err);
-            *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"-1;;无法输出文字识别的调试图片，错误信息：%@", err]}];
-            return nil;
-        }
-
-        //test = [self drawTextRectangle:CGRectMake(100, 100, 100, 100) andText:@"test"];
-
-        float rectWidth = (boundingBox.topRight.x - boundingBox.topLeft.x) * recognizeRect.size.width;
-        float rectHeight = abs(boundingBox.topLeft.y - boundingBox.bottomLeft.y) * recognizeRect.size.height;
-        float rectx = boundingBox.topLeft.x * recognizeRect.size.width + recognizeRect.origin.x;
-        float recty = (1 - boundingBox.topLeft.y) * recognizeRect.size.height + recognizeRect.origin.y;
-
-        CGRect rect = CGRectMake(rectx, recty, rectWidth, rectHeight);
-        //NSLog(@"com.zjx.springboard: rect: recognizeRect: %f, boundingBox: %f", recognizeRect.origin.y, boundingBox.topLeft.y);
-        // draw text rectangles
-        [self drawRectangle:rect inContext:ctx withColor:[UIColor greenColor]];
-        
-        // draw filled rectangle
-        CGContextSetFillColorWithColor(ctx, [[UIColor redColor] colorWithAlphaComponent:0.3].CGColor); // set color
-        CGContextFillRect(ctx, rect);
-
-        // draw text
-        [[UIColor redColor] setFill]; // set color
-        UIFont *font = [UIFont boldSystemFontOfSize:20]; //set font size
-        rect.origin.y = rect.origin.y + rect.size.height; // draw
-        [textString drawInRect:CGRectIntegral(rect) withFont:font]; 
-
-        //NSLog(@"com.zjx.springboard: string: %@, topLeft: %f, topright:%f", textString, boundingBox.topLeft.x, boundingBox.topRight.x);
-
+        inProgress = false;
+        return;
     }
 
+    UIGraphicsBeginImageContextWithOptions(image.size, NO, 0);
+    [image drawInRect:CGRectMake(0, 0, image.size.width, image.size.height)];
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
 
- 
-	// make image out of bitmap context
-	UIImage *retImage = UIGraphicsGetImageFromCurrentImageContext();
- 
-	// free the context
-	UIGraphicsEndImageContext();
+    for (VNRecognizedTextObservation* i in requestResult.results)
+    {
+        NSArray *candidates = [i topCandidates:1];
+        if (candidates.count == 0) continue;
+        VNRecognizedText* text = candidates[0];
+        NSString* textString = [text string];
+        VNRectangleObservation* box = [text boundingBoxForRange:NSMakeRange(0, [textString length]) error:NULL];
+        if (!box) continue;
 
-	return retImage;
+        float rectWidth = (box.topRight.x - box.topLeft.x) * workingSize.width;
+        float rectHeight = fabs(box.topLeft.y - box.bottomLeft.y) * workingSize.height;
+        float rectx = box.topLeft.x * workingSize.width;
+        float recty = (1 - box.topLeft.y) * workingSize.height;
+
+        CGRect rect = CGRectMake(rectx, recty, rectWidth, rectHeight);
+        [self drawRectangle:rect inContext:ctx withColor:[UIColor greenColor]];
+
+        CGContextSetFillColorWithColor(ctx, [[UIColor redColor] colorWithAlphaComponent:0.3].CGColor);
+        CGContextFillRect(ctx, rect);
+
+        [[UIColor redColor] setFill];
+        [textString drawInRect:CGRectIntegral(rect) withAttributes:@{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:20],
+            NSForegroundColorAttributeName: [UIColor redColor]
+        }];
+    }
+
+    UIImage *retImage = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+
+    [[NSFileManager defaultManager] createDirectoryAtPath:[imagePath stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    [UIImageJPEGRepresentation(retImage, 0.7) writeToFile:imagePath atomically:YES];
+    inProgress = false;
 }
-
-
-- (void)setMinimumHeight:(float)height {
-    request.minimumTextHeight = height;
-}
-
-- (void)setCustomWords:(NSArray*)customWords {
-    request.customWords = customWords;
-}
-
-- (void)setRecognitionLevel:(VNRequestTextRecognitionLevel)level {
-    request.recognitionLevel = level;
-}
-
-- (void)setLanguages:(NSArray*)languages {
-    requestedLanguages = [languages copy];
-}
-
-- (void)setCorrection:(BOOL)correct {
-    request.usesLanguageCorrection = correct;
-}
-
 
 @end
+
+#pragma mark - 自检
+
+// 自检结果直接上屏给用户看，去掉内部协议前缀
+static NSString *ZXOcrCleanMessage(NSString *message)
+{
+    NSString *text = [message stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([text hasPrefix:@"-1;;"]) text = [text substringFromIndex:4];
+    return text;
+}
+
+static NSDictionary *ZXOcrVisionStatus(void)
+{
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[@"available"] = @NO;
+
+    if (!NSClassFromString(@"VNRecognizeTextRequest"))
+    {
+        info[@"error"] = @"系统没有 Vision 文字识别（iOS 13 以下不支持）";
+        return info;
+    }
+
+    NSMutableArray *languages = [NSMutableArray array];
+    NSString *lastError = nil;
+    for (NSNumber *rev in @[@3, @2, @1])
+    {
+        NSError *err = nil;
+        NSArray *langs = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
+                                                                                             revision:[rev unsignedIntegerValue]
+                                                                                                error:&err];
+        if (langs.count)
+        {
+            languages = [langs mutableCopy];
+            info[@"revision"] = rev;
+            break;
+        }
+        if (err) lastError = err.localizedDescription;
+    }
+
+    if (languages.count)
+    {
+        info[@"available"] = @YES;
+        info[@"language_count"] = @(languages.count);
+        info[@"languages"] = languages;
+        info[@"supports_zh"] = @([languages containsObject:@"zh-Hans"] || [languages containsObject:@"zh-Hant"]);
+    }
+    else if (lastError.length)
+    {
+        info[@"error"] = lastError;
+    }
+    return info;
+}
+
+NSDictionary *ZXOcrRunDiagnosis(void)
+{
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSString *engine = ZXOcrEngineKey();
+
+    out[@"engine"] = engine;
+    out[@"engine_name"] = ZXOcrEngineName(engine);
+    out[@"config_path"] = ZX_OCR_CONFIG_PATH;
+    out[@"vision"] = ZXOcrVisionStatus();
+    out[@"tesseract"] = ZXOcrTesseractStatus();
+
+    CGImageRef screenshot = [Screen createScreenShotCGImageRef];
+    if (!screenshot)
+    {
+        out[@"ok"] = @NO;
+        out[@"error"] = @"截图失败：拿不到当前屏幕画面";
+        return out;
+    }
+
+    int orientation = [Screen getScreenOrientation];
+    out[@"orientation"] = @(orientation);
+
+    NSDate *start = [NSDate date];
+    NSError *error = nil;
+    VKOcrManager *manager = [[VKOcrManager alloc] initWithCGImage:screenshot area:CGRectZero orientation:orientation];
+    [manager setLanguages:@[@"zh-Hans", @"en-US"]];
+    [manager setMinimumHeight:1.0f / 32.0f];
+    NSString *text = [manager recognize:&error];
+    CFRelease(screenshot);
+
+    double elapsed = -[start timeIntervalSinceNow] * 1000.0;
+    out[@"elapsed_ms"] = @((int)lround(elapsed));
+
+    if (text == nil)
+    {
+        out[@"ok"] = @NO;
+        out[@"error"] = ZXOcrCleanMessage(error.localizedDescription ?: @"识别失败（没有错误信息）");
+        return out;
+    }
+
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSString *item in [text componentsSeparatedByString:@";;"])
+    {
+        NSString *piece = [[item componentsSeparatedByString:@",,"] firstObject];
+        piece = [piece stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (piece.length) [lines addObject:piece];
+    }
+
+    out[@"ok"] = @YES;
+    out[@"line_count"] = @(lines.count);
+    out[@"lines"] = lines;
+    return out;
+}

@@ -138,6 +138,8 @@ typedef NS_ENUM(NSInteger, FNPanelMode) {
     UIButton        *_recordBtn;
     UIButton        *_newScriptBtn;  // 挑脚本时顶行的「＋」：弹菜单（新建 / 导入）
     UIButton        *_flowSettingsBtn; // 流程编辑页的「设置」：循环次数/间隔 + 定时启动结束
+    UIButton        *_undoBtn;       // 流程编辑页的撤销
+    UIButton        *_redoBtn;       // 流程编辑页的恢复
     UIButton        *_biliBtn;      // 流程编辑页「设置」左边的文字入口：弹交流与免责声明
     UIImageView     *_resizeGrip;   // 右下角把手：拖它改面板大小
     FNPanelMode      _panelMode;    // 功能页 / 流程编辑页
@@ -333,6 +335,21 @@ typedef NS_ENUM(NSInteger, FNPanelMode) {
         [[FlowWindow shared] showSettings];
     }] forControlEvents:UIControlEventTouchUpInside];
     [_cardView addSubview:_flowSettingsBtn];
+
+    // 流程编辑页顶行：撤销 / 恢复（图标，紧跟「设置」左边）
+    _undoBtn = fnMakeButton(@"", [UIColor systemBlueColor]);
+    [_undoBtn setImage:fnSymbol(@"arrow.uturn.backward") forState:UIControlStateNormal];
+    [_undoBtn addAction:[UIAction actionWithTitle:@"" image:nil identifier:nil handler:^(__kindof UIAction *a) {
+        [[FlowWindow shared] undo];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_undoBtn];
+
+    _redoBtn = fnMakeButton(@"", [UIColor systemBlueColor]);
+    [_redoBtn setImage:fnSymbol(@"arrow.uturn.forward") forState:UIControlStateNormal];
+    [_redoBtn addAction:[UIAction actionWithTitle:@"" image:nil identifier:nil handler:^(__kindof UIAction *a) {
+        [[FlowWindow shared] redo];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_redoBtn];
 
     // 设置左边的文字入口：点了弹「交流与免责声明」
     _biliBtn = fnMakeButton(@"bilibili:小新Lap", [UIColor systemPinkColor]);
@@ -562,18 +579,21 @@ typedef NS_ENUM(NSInteger, FNPanelMode) {
     _runBtn.hidden = (_pickingScript || flow);
     _saveBtn.hidden = (_pickingScript || flow);
     _flowSettingsBtn.hidden = !flow;
+    _undoBtn.hidden = !flow;
+    _redoBtn.hidden = !flow;
     _biliBtn.hidden = !flow;
     _recordBtn.hidden = !_pickingScript;
     _newScriptBtn.hidden = !_pickingScript;
+    [self refreshHistoryButtons];
 
-    // 顶行从右往左排：✕ / 保存 / 运行 / 设置 / 录制 / ＋（隐藏的不占位），剩下的左边给脚本选择（约占卡片 1/3）
+    // 顶行从右往左排：✕ / 保存 / 运行 / 设置 / 撤销 / 恢复 / 录制 / ＋（隐藏的不占位），剩下的左边给脚本选择（约占卡片 1/3）
     CGFloat topY = 6.0f, topH = 36.0f, gap = 6.0f;
     CGFloat rightX = cardW - 8.0f;
     _closeBtn.frame = CGRectMake(rightX - 32.0f, topY, 32.0f, topH);
     rightX -= (32.0f + gap);
 
-    NSArray<UIButton *> *topButtons = @[ _saveBtn, _runBtn, _flowSettingsBtn, _biliBtn, _recordBtn, _newScriptBtn ];
-    NSArray<NSNumber *> *topWidths = @[ @64.0, @64.0, @40.0, @110.0, @60.0, @40.0 ];
+    NSArray<UIButton *> *topButtons = @[ _saveBtn, _runBtn, _flowSettingsBtn, _undoBtn, _redoBtn, _biliBtn, _recordBtn, _newScriptBtn ];
+    NSArray<NSNumber *> *topWidths = @[ @64.0, @64.0, @40.0, @34.0, @34.0, @110.0, @60.0, @40.0 ];
     for (NSUInteger i = 0; i < topButtons.count; i++) {
         UIButton *btn = topButtons[i];
         if (btn.hidden) continue;
@@ -590,6 +610,17 @@ typedef NS_ENUM(NSInteger, FNPanelMode) {
 
     // 右下角把手（往内缩 8pt，免得被圆角裁掉）
     _resizeGrip.frame = CGRectMake(cardW - 8.0f - FN_GRIP, cardH - 8.0f - FN_GRIP, FN_GRIP, FN_GRIP);
+}
+
+// 撤销 / 恢复按钮的可用状态：跟着编辑器的历史栈走，没得撤销就置灰
+- (void)refreshHistoryButtons {
+    FlowWindow *editor = [FlowWindow shared];
+    BOOL canUndo = [editor canUndo];
+    BOOL canRedo = [editor canRedo];
+    _undoBtn.enabled = canUndo;
+    _redoBtn.enabled = canRedo;
+    _undoBtn.alpha = canUndo ? 1.0f : 0.32f;
+    _redoBtn.alpha = canRedo ? 1.0f : 0.32f;
 }
 
 #pragma mark - 拖动卡片
@@ -1691,11 +1722,15 @@ static NSString *fnImportExportFolder(void) {
     ZXShowMiniMenuNearView(_newScriptBtn, menuItems);
 }
 
-// 长按脚本行：复制 / 重命名 / 导出 / 移动 / 删除
+// 长按脚本行：显示启停悬浮窗 / 复制 / 重命名 / 导出 / 移动 / 删除
 - (void)showScriptActionMenuForPath:(NSString *)path anchor:(UIView *)anchor {
     if (!anchor) return;
     __weak typeof(self) weakSelf = self;
     ZXShowMiniMenuNearView(anchor, @[
+        @{ @"title": @"显示启停悬浮窗", @"icon": @"play.circle", @"action": ^{
+            [ScriptFloat setBallEnabled:YES forScriptPath:path];
+            showAlertBox(@"已显示", @"这个脚本的启停悬浮窗已经打开，点它就能开始 / 停止。", 2);
+        } },
         @{ @"title": @"复制", @"icon": @"doc.on.doc", @"action": ^{
             [weakSelf duplicateScriptAtPath:path];
         } },

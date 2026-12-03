@@ -39,6 +39,15 @@ static BOOL fwFlowElseEnabled(NSDictionary *step)
     return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : YES;
 }
 
+// 识图：「识别成功后点击图片」，缺省开（旧脚本没这个键也按开处理）
+BOOL FlowImageClicksWhenFound(NSDictionary *step)
+{
+    id v = step[@"ClickFound"];
+    if ([v isKindOfClass:[NSNumber class]]) return [v boolValue];
+    if ([v isKindOfClass:[NSString class]]) return [v length] == 0 || [v boolValue];
+    return YES;
+}
+
 NSString * const kFlowFileName = @"flow.plist";
 NSString * const kFlowTemplateFolder = @"/var/mobile/Library/ZXTouch/tpl";
 
@@ -279,12 +288,16 @@ static NSString *fwSimValue(id value)
 
         FlowStepType *image = [self type:kFlowImage title:@"识图" symbol:@"photo.fill" condition:YES];
         image.category = kCatCondition;
-        image.hint = @"「找不到时隔几秒再找」「最多重试几次」：重试用完还没在屏幕上找到目标，才执行「不成立时」里的动作；填 0 次就是只判断一次。框选的区域会被后台保存成模板图，用来在全屏里找这个图案。";
+        image.hint = @"框选的区域会被后台保存成模板图，用来在全屏里找这个图案。「识别成功后点击图片」开着时，找到就直接点图片中心；关掉就只判断、不点。";
         image.pickActionTitle = @"从屏幕框选要找的区域";
         image.pickMode = FlowPickModeTemplate;
         image.pickTargets = @[@"X1", @"Y1", @"X2", @"Y2"];
+        FlowFieldSpec *imageClick = [FlowFieldSpec key:@"ClickFound" title:@"识别成功后点击图片" integer:NO def:@"1"];
+        imageClick.choiceTitles = @[ @"开", @"关" ];
+        imageClick.choiceValues = @[ @"1", @"0" ];
         image.fields = [@[
             [FlowFieldSpec numKey:@"Threshold" title:@"相似度（0-1）" integer:NO def:@"0.8"],
+            imageClick,
             [FlowFieldSpec key:@"X1" title:@"区域左" integer:YES def:@"0"],
             [FlowFieldSpec key:@"Y1" title:@"区域上" integer:YES def:@"0"],
             [FlowFieldSpec key:@"X2" title:@"区域右" integer:YES def:@"0"],
@@ -611,8 +624,9 @@ static NSString *fwSimValue(id value)
                 [self textForValue:step[@"Count"]]];
     }
     if ([kind isEqualToString:kFlowImage]) {
-        return [NSString stringWithFormat:@"如果屏幕里匹配到目标（相似度≥%@）",
-                [self textForValue:step[@"Threshold"]]];
+        return [NSString stringWithFormat:@"如果屏幕里匹配到目标（相似度≥%@）%@",
+                [self textForValue:step[@"Threshold"]],
+                FlowImageClicksWhenFound(step) ? @"，找到就点它" : @""];
     }
     if ([kind isEqualToString:kFlowOCR]) {
         NSString *text = [step[@"Text"] isKindOfClass:[NSString class]] ? step[@"Text"] : @"";
@@ -724,10 +738,44 @@ static NSString *fwSimValue(id value)
 
 #pragma mark - 流程读写
 
+// 新建步骤默认值的字段表：App 的设置页拿它渲染，不重复维护一份类型清单。
+// 带 pickerKind 的字段（选 App / 铃声 / 语言 / 脚本）要真机列表才能填，这里不给。
++ (NSDictionary *)stepDefaultsMetadata
+{
+    NSMutableArray *types = [NSMutableArray array];
+    for (FlowStepType *type in [self allStepTypes]) {
+        NSMutableArray *fields = [NSMutableArray array];
+        for (FlowFieldSpec *spec in type.fields) {
+            if (spec.pickerKind.length > 0) continue;
+            NSMutableDictionary *field = [NSMutableDictionary dictionary];
+            field[@"key"] = spec.key ?: @"";
+            field[@"title"] = spec.title ?: spec.key ?: @"";
+            field[@"integer"] = @(spec.integer);
+            field[@"numeric"] = @(spec.numeric);
+            field[@"default"] = spec.defaultValue ?: @"";
+            if (spec.choiceTitles.count > 0) {
+                NSArray<NSString *> *values = (spec.choiceValues.count == spec.choiceTitles.count)
+                    ? spec.choiceValues : spec.choiceTitles;
+                NSMutableArray *choices = [NSMutableArray array];
+                for (NSUInteger i = 0; i < spec.choiceTitles.count; i++) {
+                    [choices addObject:@{ @"title": spec.choiceTitles[i], @"value": values[i] }];
+                }
+                field[@"choices"] = choices;
+            }
+            [fields addObject:field];
+        }
+        if (fields.count == 0) continue;
+        [types addObject:@{ @"kind": type.kind ?: @"",
+                            @"title": type.title ?: type.kind ?: @"",
+                            @"fields": fields }];
+    }
+    return @{ @"ok": @YES, @"types": types };
+}
+
 + (NSMutableDictionary *)emptyFlow
 {
     return [@{ @"Version": @1,
-               @"LoopTimes": @0,
+               @"LoopTimes": @1,
                @"LoopInterval": @0.2,
                @"Steps": [NSMutableArray array] } mutableCopy];
 }
@@ -947,6 +995,42 @@ static NSString *fwSimValue(id value)
     return result;
 }
 
+// 复制出来的是一步新的：UID 与框选画面方向都要清掉，否则两步共用同一张截图
+static void fwStripStepIdentity(id steps)
+{
+    if (![steps isKindOfClass:[NSArray class]]) return;
+    for (NSMutableDictionary *step in steps) {
+        if (![step isKindOfClass:[NSMutableDictionary class]]) continue;
+        [step removeObjectForKey:@"UID"];
+        [step removeObjectForKey:@"FrameOrientation"];
+        fwStripStepIdentity(step[@"Steps"]);
+        fwStripStepIdentity(step[@"Then"]);
+        fwStripStepIdentity(step[@"Else"]);
+    }
+}
+
++ (NSMutableDictionary *)duplicateStepFromStep:(NSDictionary *)step
+{
+    NSMutableDictionary *copy = [self mutableStepFromStep:step];
+    if (!copy) return nil;
+    fwStripStepIdentity(@[ copy ]);
+    return copy;
+}
+
+// 收集流程里所有步骤的 UID（框选画面的文件名靠它）
+static void fwCollectStepUIDs(id steps, NSMutableSet<NSString *> *out)
+{
+    if (![steps isKindOfClass:[NSArray class]]) return;
+    for (NSDictionary *step in steps) {
+        if (![step isKindOfClass:[NSDictionary class]]) continue;
+        NSString *uid = step[@"UID"];
+        if ([uid isKindOfClass:[NSString class]] && uid.length > 0) [out addObject:uid];
+        fwCollectStepUIDs(step[@"Steps"], out);
+        fwCollectStepUIDs(step[@"Then"], out);
+        fwCollectStepUIDs(step[@"Else"], out);
+    }
+}
+
 + (BOOL)saveFlow:(NSDictionary *)flow toBundle:(NSString *)bundlePath error:(NSError **)error
 {
     NSFileManager *manager = [NSFileManager defaultManager];
@@ -958,6 +1042,16 @@ static NSString *fwSimValue(id value)
     if (![flow writeToFile:path atomically:YES]) {
         if (error) *error = [self error:@"无法写入 flow.plist。"];
         return NO;
+    }
+    // 步骤删掉 / 重新框选之后，pick 目录里没人引用的截图顺手清掉，别越攒越多
+    NSMutableSet<NSString *> *alive = [NSMutableSet set];
+    fwCollectStepUIDs(flow[@"Steps"], alive);
+    NSString *pickFolder = [bundlePath stringByAppendingPathComponent:@"pick"];
+    for (NSString *name in [manager contentsOfDirectoryAtPath:pickFolder error:nil]) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"jpg"]) continue;
+        if (![alive containsObject:name.stringByDeletingPathExtension]) {
+            [manager removeItemAtPath:[pickFolder stringByAppendingPathComponent:name] error:nil];
+        }
     }
     return YES;
 }
@@ -1160,6 +1254,47 @@ static NSInteger flowNextCodeSeq(void)
     double retryInterval = [step[@"RetryInterval"] doubleValue];
     if (retryInterval < 0) retryInterval = 0;
     NSString *intervalText = [self textForValue:@(retryInterval)];
+
+    // 识图：命中后点图片中心（默认开）。点要的是「找图」返回的坐标，所以先把结果收进变量，
+    // 再拿它判真假——不能像别的条件那样只判一次真假。
+    if ([kind isEqualToString:kFlowImage] && FlowImageClicksWhenFound(step))
+    {
+        NSInteger seq = flowNextCodeSeq();
+        NSString *posVar = [NSString stringWithFormat:@"_zx_pos%ld", (long)seq];
+        if (retryTimes > 0)
+        {
+            NSInteger attempts = retryTimes + 1;
+            NSString *iVar = [NSString stringWithFormat:@"_zx_i%ld", (long)seq];
+            [self appendLine:out indent:indent
+                        text:[NSString stringWithFormat:@"for %@ in range(%ld):      # 识图：最多试 %ld 次（每 %@ 秒一次）",
+                              iVar, (long)attempts, (long)attempts, intervalText]];
+            [self appendLine:out indent:indent + 1
+                        text:[NSString stringWithFormat:@"%@ = %@", posVar, condition]];
+            [self appendLine:out indent:indent + 1 text:[NSString stringWithFormat:@"if %@:", posVar]];
+            [self appendLine:out indent:indent + 2 text:@"break"];
+            if (retryInterval > 0)
+            {
+                [self appendLine:out indent:indent + 1
+                            text:[NSString stringWithFormat:@"time.sleep(%@)", intervalText]];
+            }
+        }
+        else
+        {
+            [self appendLine:out indent:indent
+                        text:[NSString stringWithFormat:@"%@ = %@      # 找图：命中就是图片中心", posVar, condition]];
+        }
+        [self appendLine:out indent:indent text:[NSString stringWithFormat:@"if %@:      # 识图", posVar]];
+        [self appendLine:out indent:indent + 1
+                    text:[NSString stringWithFormat:@"点(%@[0], %@[1])      # 识别成功就点图片中心", posVar, posVar]];
+        [self appendActions:step[@"Then"] to:out indent:indent + 1];
+        id clickElseActions = fwFlowElseEnabled(step) ? step[@"Else"] : nil;
+        if ([clickElseActions isKindOfClass:[NSArray class]] && [clickElseActions count] > 0)
+        {
+            [self appendLine:out indent:indent text:@"else:"];
+            [self appendActions:clickElseActions to:out indent:indent + 1];
+        }
+        return;
+    }
 
     if (retryTimes > 0) {
         NSInteger seq = flowNextCodeSeq();

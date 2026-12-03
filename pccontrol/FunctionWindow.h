@@ -20,6 +20,8 @@
 - (void) openFlowBundle:(NSString *)bundlePath;
 // 新建可视化脚本包并直接打开编辑器（App 发 44;;new;; 时用）
 - (void) createFlowScriptAtPath:(NSString *)bundlePath;
+// 流程编辑器的撤销 / 恢复按钮可用状态（编辑器每次落盘后回调这里）
+- (void) refreshHistoryButtons;
 @end
 
 // 界面外观取自配置：appearance_mode 直接存 UIUserInterfaceStyle

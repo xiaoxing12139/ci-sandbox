@@ -32,6 +32,10 @@ extern NSString * const kPickEnd;
 extern NSString * const kPickRect;
 extern NSString * const kPickHex;
 extern NSString * const kPickTemplate;
+/// 冻帧本身（UIImage，原始竖屏帧）与它当时的方向（NSNumber）—— 框选 / 识图模式下带回，
+/// 存起来下次再进编辑就能铺同一张画面，而不是重新抓一帧（画面早跑掉了）
+extern NSString * const kPickFrame;
+extern NSString * const kPickFrameOrientation;
 
 @interface PickOverlay : NSObject
 
@@ -43,6 +47,15 @@ extern NSString * const kPickTemplate;
 + (void)presentWithMode:(FlowPickMode)mode
            initialStart:(CGPoint)start hasStart:(BOOL)hasStart
              initialEnd:(CGPoint)end hasEnd:(BOOL)hasEnd
+             completion:(void (^)(NSDictionary *result))completion
+                 cancel:(void (^)(void))cancel;
+
+/// 同上，并铺一张上次的冻帧（frame 为 nil 就现抓一帧）；orientation 是那张帧当时的方向
++ (void)presentWithMode:(FlowPickMode)mode
+           initialStart:(CGPoint)start hasStart:(BOOL)hasStart
+             initialEnd:(CGPoint)end hasEnd:(BOOL)hasEnd
+          restoredFrame:(UIImage *)frame
+   restoredOrientation:(NSInteger)orientation
              completion:(void (^)(NSDictionary *result))completion
                  cancel:(void (^)(void))cancel;
 + (void)dismiss;

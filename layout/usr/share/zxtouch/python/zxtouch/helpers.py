@@ -87,7 +87,12 @@ def 识字(x, y, 宽, 高, 语言="zh-Hans,en-US"):
     语言列表 = [s for s in str(语言).replace("，", ",").split(",") if s]
     ok, 结果 = 设备.ocr((int(x), int(y), int(宽), int(高)), languages=语言列表)
     if not ok:
+        # 以前这里静默返回空串，用户只看到「识字没结果」，分不出是没装引擎、
+        # 语言不对还是区域里真的没字。失败原因打到日志里，脚本日志能直接看到。
+        print("[识字失败] {0}".format(结果))
         return ""
+    if not 结果:
+        print("[识字] 区域内有文字识别结果为空，可能是区域太小或字太小")
     return "".join(str(项.get("text", "")) for 项 in 结果)
 
 

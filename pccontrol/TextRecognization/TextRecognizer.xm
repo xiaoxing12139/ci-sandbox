@@ -6,21 +6,17 @@
 
 NSArray<NSString *> *ZXSupportedOCRLanguages(void)
 {
-    NSError *err = nil;
-    NSArray *languages = nil;
-    if (SYSTEM_VERSION_LESS_THAN(@"14.0"))
+    // 从高版本往下试：iOS 16 的 revision 3 比 revision 2 多支持一批语种，
+    // 一直问 revision 2 会让用户在下拉里选不到本来能用的语言。
+    for (NSNumber *rev in @[@3, @2, @1])
     {
-        languages = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate revision:1 error:&err];
+        NSError *err = nil;
+        NSArray *languages = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate
+                                                                                                 revision:[rev unsignedIntegerValue]
+                                                                                                    error:&err];
+        if (languages.count > 0) return languages;
     }
-    else
-    {
-        languages = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate revision:2 error:&err];
-        if (languages.count == 0)
-        {
-            languages = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:VNRequestTextRecognitionLevelAccurate revision:1 error:&err];
-        }
-    }
-    return languages ?: @[];
+    return @[];
 }
 
 NSString* performTextRecognizerTextFromRawData(UInt8* eventData, NSError** error)
@@ -77,7 +73,7 @@ NSString* performTextRecognizerTextFromRawData(UInt8* eventData, NSError** error
         // parse minimum_height part
         if (minimumHeight <= 0)
         {
-            minimumHeight = 1/32;
+            minimumHeight = 1.0f / 32.0f;   // 旧版写的 1/32 是整数除法，恒等于 0
         }
 
         // parse level
@@ -90,6 +86,11 @@ NSString* performTextRecognizerTextFromRawData(UInt8* eventData, NSError** error
 
         // screen shot
         CGImageRef screenshot = [Screen createScreenShotCGImageRef];
+        if (!screenshot)
+        {
+            *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999 userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别失败：拿不到当前屏幕画面（截图失败），请稍后再试\r\n"}];
+            return nil;
+        }
 
         int orientation = [Screen getScreenOrientation];
 
@@ -138,15 +139,7 @@ NSString* performTextRecognizerTextFromRawData(UInt8* eventData, NSError** error
             level = VNRequestTextRecognitionLevelFast;
         }
 
-        NSArray *supportedLanguage;
-        if (SYSTEM_VERSION_LESS_THAN(@"14.0"))
-        {
-            supportedLanguage = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:level revision:1 error:error];
-        }
-        else
-        {
-            supportedLanguage = [VNRecognizeTextRequest supportedRecognitionLanguagesForTextRecognitionLevel:level revision:2 error:error];
-        }
+        NSArray *supportedLanguage = ZXSupportedOCRLanguages();
 
         return [supportedLanguage componentsJoinedByString:@";;"];
     }

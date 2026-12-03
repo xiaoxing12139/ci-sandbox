@@ -53,6 +53,12 @@
 /// 顶栏左键返回上一页（根页什么都不做）
 - (void)goBack;
 
+/// 撤销 / 恢复：每次落盘记一步，最多 40 步；换脚本时清空
+- (BOOL)canUndo;
+- (BOOL)canRedo;
+- (void)undo;
+- (void)redo;
+
 /// 面板内「bilibili:小新Lap」：弹交流方式与免责声明说明浮窗
 - (void)showAboutSheet;
 

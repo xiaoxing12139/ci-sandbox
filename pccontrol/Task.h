@@ -45,6 +45,14 @@
 // 45：Python 依赖诊断，返回 JSON
 #define TASK_PYTHON_CHECK 45
 
+// 55：文字识别自检，返回 JSON
+// 选中引擎的可用性 + 两个引擎的状态 + 真识别一帧当前屏幕
+#define TASK_OCR_CHECK 55
+
+// 56：可视化脚本「新建步骤默认值」的字段表，返回 JSON
+// App 用它渲染设置页，改的值存进 config.plist 的 step_defaults（所有脚本共用）
+#define TASK_STEP_DEFAULTS 56
+
 // 46：返回主屏幕（无载荷）
 #define TASK_GO_HOME 46
 // 47：关闭 App（杀后台）；载荷 = bundle id

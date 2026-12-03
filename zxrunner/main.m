@@ -45,38 +45,143 @@ static void (*p_tessDelete)(void *);
 static void *(*p_pixRead)(const char *);
 static void (*p_pixDestroy)(void **);
 
-static const char *zx_first_readable(const char *a, const char *b)
+/*
+Tesseract 这一侧的三个老毛病，全在这里修掉：
+1. 库名/目录写死：只认 libtesseract.5.dylib 和 tesseract-ocr/5/tessdata。
+   Procursus 上装 4.x / 6.x、或者系统自带 leptonica 的机器直接报「引擎没装」。
+2. 语言写死 `chi_sim+eng`：deb 里只打包了 chi_sim.traineddata，
+   初始化要 eng 就必然失败，报「cannot load language data chi_sim+eng」。
+3. 失败只回一句英文错误，用户看不懂也不知道差什么。
+现在：库和语言目录都扫出来，语言按磁盘上真实存在的 .traineddata 过滤，缺什么直接说缺什么。
+*/
+
+static NSArray<NSString *> *g_tessLangs = nil;
+static NSString *g_tessLibPath = nil;
+static NSString *g_tessLeptPath = nil;
+static NSString *g_tessDataPath = nil;
+
+static NSString *ZXFirstExistingPath(NSArray<NSString *> *paths)
 {
-    if (access(a, R_OK) == 0) return a;
-    if (access(b, R_OK) == 0) return b;
-    return NULL;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths)
+    {
+        if ([fm isReadableFileAtPath:path]) return path;
+    }
+    return nil;
+}
+
+// 目录里按前缀找 .dylib，取版本号最大的一个（libtesseract.5 优先于 .4，版本号优先于无版本号）
+static NSString *ZXFindLibrary(NSString *dir, NSString *prefix)
+{
+    NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
+    NSMutableArray *hits = [NSMutableArray array];
+    for (NSString *name in items)
+    {
+        if (![name hasPrefix:prefix]) continue;
+        if (![name hasSuffix:@".dylib"]) continue;
+        [hits addObject:name];
+    }
+    if (hits.count == 0) return nil;
+    [hits sortUsingSelector:@selector(compare:)];
+    return [dir stringByAppendingPathComponent:hits.lastObject];
+}
+
+static NSString *ZXFindLibraryInAnyDir(NSArray<NSString *> *dirs, NSString *prefix)
+{
+    for (NSString *dir in dirs)
+    {
+        NSString *hit = ZXFindLibrary(dir, prefix);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+// tessdata 目录候选：/var/jb 与系统根都找，中间层版本号目录（5 / 4.00 / 4 / 6）都扫
+static NSArray<NSString *> *ZXTessDataCandidates(void)
+{
+    NSMutableArray *dirs = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSArray *roots = @[ @"/var/jb/usr/share", @"/var/jb/usr/local/share", @"/usr/share", @"/usr/local/share" ];
+    for (NSString *root in roots)
+    {
+        NSString *orc = [root stringByAppendingPathComponent:@"tesseract-ocr"];
+        NSArray *subs = [fm contentsOfDirectoryAtPath:orc error:NULL];
+        for (NSString *sub in subs)
+        {
+            [dirs addObject:[[orc stringByAppendingPathComponent:sub] stringByAppendingPathComponent:@"tessdata"]];
+        }
+        [dirs addObject:[root stringByAppendingPathComponent:@"tessdata"]];
+    }
+    [dirs addObject:@"/var/jb/usr/share/tesseract-ocr/5/tessdata"];
+    [dirs addObject:@"/var/jb/usr/share/tesseract-ocr/4.00/tessdata"];
+    [dirs addObject:@"/usr/share/tesseract-ocr/5/tessdata"];
+    return dirs;
+}
+
+static NSArray<NSString *> *ZXTessLanguagesIn(NSString *dir)
+{
+    NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
+    NSMutableArray *langs = [NSMutableArray array];
+    for (NSString *name in items)
+    {
+        if (![name hasSuffix:@".traineddata"]) continue;
+        [langs addObject:[name stringByDeletingPathExtension]];
+    }
+    [langs sortUsingSelector:@selector(compare:)];
+    return langs;
+}
+
+static NSString *ZXTessDataDir(void)
+{
+    if (g_tessDataPath) return g_tessDataPath;
+    for (NSString *dir in ZXTessDataCandidates())
+    {
+        if (ZXTessLanguagesIn(dir).count > 0)
+        {
+            g_tessDataPath = dir;
+            break;
+        }
+    }
+    return g_tessDataPath;
+}
+
+static NSArray<NSString *> *ZXTessAvailableLanguages(void)
+{
+    if (g_tessLangs) return g_tessLangs;
+    NSString *dir = ZXTessDataDir();
+    g_tessLangs = dir ? ZXTessLanguagesIn(dir) : @[];
+    return g_tessLangs;
 }
 
 static int zx_tess_load(void)
 {
     if (g_tessLoadState == 1) return 0;
-    if (g_tessLoadState == -1) return -1;
+    if (g_tessLoadState < 0) return -1;
 
-    const char *leptPath = zx_first_readable("/var/jb/usr/lib/liblept.5.dylib", "/usr/lib/liblept.5.dylib");
-    const char *tessPath = zx_first_readable("/var/jb/usr/lib/libtesseract.5.dylib", "/usr/lib/libtesseract.5.dylib");
-    if (!leptPath || !tessPath)
+    NSArray *libDirs = @[ @"/var/jb/usr/lib", @"/var/jb/usr/local/lib", @"/usr/lib", @"/usr/local/lib" ];
+    g_tessLeptPath = ZXFindLibraryInAnyDir(libDirs, @"liblept");
+    g_tessLibPath = ZXFindLibraryInAnyDir(libDirs, @"libtesseract");
+    if (!g_tessLeptPath || !g_tessLibPath)
     {
-        snprintf(g_tessError, sizeof(g_tessError), "OCR engine is not installed");
+        snprintf(g_tessError, sizeof(g_tessError),
+                 "未安装 Tesseract 运行库（找不到 %s）",
+                 !g_tessLeptPath ? "liblept" : "libtesseract");
         g_tessLoadState = -2;
         return -1;
     }
 
-    void *lept = dlopen(leptPath, RTLD_NOW | RTLD_GLOBAL);
+    void *lept = dlopen(g_tessLeptPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!lept)
     {
-        snprintf(g_tessError, sizeof(g_tessError), "dlopen liblept failed: %s", dlerror());
+        snprintf(g_tessError, sizeof(g_tessError), "liblept 加载失败：%s", dlerror());
         g_tessLoadState = -1;
         return -1;
     }
-    void *tess = dlopen(tessPath, RTLD_NOW | RTLD_LOCAL);
+    void *tess = dlopen(g_tessLibPath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
     if (!tess)
     {
-        snprintf(g_tessError, sizeof(g_tessError), "dlopen libtesseract failed: %s", dlerror());
+        snprintf(g_tessError, sizeof(g_tessError), "libtesseract 加载失败：%s", dlerror());
         g_tessLoadState = -1;
         return -1;
     }
@@ -95,13 +200,64 @@ static int zx_tess_load(void)
     if (!p_pixRead || !p_pixDestroy || !p_tessCreate || !p_tessInit3 || !p_tessSetPsm ||
         !p_tessSetImage2 || !p_tessGetText || !p_tessDeleteText || !p_tessDelete)
     {
-        snprintf(g_tessError, sizeof(g_tessError), "missing OCR engine symbols");
+        snprintf(g_tessError, sizeof(g_tessError), "Tesseract 运行库缺少符号（版本不匹配）");
+        g_tessLoadState = -1;
+        return -1;
+    }
+
+    if (!ZXTessDataDir())
+    {
+        snprintf(g_tessError, sizeof(g_tessError), "没有语言数据（tessdata 目录不存在或为空）");
         g_tessLoadState = -1;
         return -1;
     }
 
     g_tessLoadState = 1;
     return 0;
+}
+
+// 只请求磁盘上真实存在的语言；缺的语言写进 g_tessError 给外面提示
+static char *zx_tess_filter_langs(const char *requested)
+{
+    NSArray *available = ZXTessAvailableLanguages();
+    NSMutableArray *picked = [NSMutableArray array];
+    NSMutableArray *missing = [NSMutableArray array];
+
+    NSString *raw = [NSString stringWithUTF8String:requested] ?: @"";
+    for (NSString *piece in [raw componentsSeparatedByString:@"+"])
+    {
+        NSString *lang = [piece stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (lang.length == 0) continue;
+        if ([available containsObject:lang])
+        {
+            if (![picked containsObject:lang]) [picked addObject:lang];
+        }
+        else
+        {
+            [missing addObject:lang];
+        }
+    }
+
+    if (picked.count == 0)
+    {
+        // 一个都没有：优先退回中文，再退回磁盘上的第一个
+        if ([available containsObject:@"chi_sim"]) [picked addObject:@"chi_sim"];
+        else if (available.count > 0) [picked addObject:available.firstObject];
+    }
+
+    if (picked.count == 0)
+    {
+        snprintf(g_tessError, sizeof(g_tessError), "没有可用的语言数据（tessdata 是空的）");
+        return NULL;
+    }
+
+    if (missing.count > 0)
+    {
+        NSLog(@"[zxrunner] ocr missing languages: %@ (available: %@)",
+              [missing componentsJoinedByString:@","], [available componentsJoinedByString:@","]);
+    }
+
+    return strdup([[picked componentsJoinedByString:@"+"] UTF8String]);
 }
 
 static void *zx_tess_api(const char *langs)
@@ -119,24 +275,24 @@ static void *zx_tess_api(const char *langs)
         g_tessSlotCount--;
     }
 
-    const char *dataPath = zx_first_readable("/var/jb/usr/share/tesseract-ocr/5/tessdata",
-                                            "/usr/share/tesseract-ocr/5/tessdata");
+    NSString *dataPath = ZXTessDataDir();
     if (!dataPath)
     {
-        snprintf(g_tessError, sizeof(g_tessError), "OCR language data is missing");
+        snprintf(g_tessError, sizeof(g_tessError), "没有语言数据（tessdata 目录不存在或为空）");
         return NULL;
     }
 
     void *api = p_tessCreate();
     if (!api)
     {
-        snprintf(g_tessError, sizeof(g_tessError), "cannot create OCR engine");
+        snprintf(g_tessError, sizeof(g_tessError), "无法创建 Tesseract 实例");
         return NULL;
     }
-    if (p_tessInit3(api, dataPath, langs) != 0)
+    if (p_tessInit3(api, dataPath.fileSystemRepresentation, langs) != 0)
     {
         p_tessDelete(api);
-        snprintf(g_tessError, sizeof(g_tessError), "cannot load language data %s", langs);
+        snprintf(g_tessError, sizeof(g_tessError), "语言数据加载失败（%s），tessdata 里现有：%s",
+                 langs, [[ZXTessAvailableLanguages() componentsJoinedByString:@","] UTF8String]);
         return NULL;
     }
     if (p_tessSetVariable) p_tessSetVariable(api, "user_defined_dpi", "300");
@@ -154,9 +310,13 @@ static void *zx_tess_warmup_thread(void *arg)
     pthread_mutex_lock(&g_tessMutex);
     if (zx_tess_load() == 0)
     {
-        if (zx_tess_api("chi_sim+eng"))
+        char *picked = zx_tess_filter_langs("chi_sim+eng");
+        if (picked)
         {
-            NSLog(@"[zxrunner] ocr warmed up (script)");
+            void *api = zx_tess_api(picked);
+            free(picked);
+            if (api) NSLog(@"[zxrunner] ocr warmed up (script)");
+            else NSLog(@"[zxrunner] ocr warm up failed: %s", g_tessError);
         }
         else
         {
@@ -387,14 +547,13 @@ static int handle_ocr(int client, NSDictionary *cmd)
     VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
     req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     req.usesLanguageCorrection = YES;
-    req.usesCPUOnly = YES;
     @try {
         req.revision = (NSUInteger)rev.integerValue;
+        req.recognitionLanguages = langs;
     } @catch (NSException *e) {
-        send_json_line(client, "error", "\"msg\":\"revision not supported\"");
+        send_json_line(client, "error", "\"msg\":\"revision or languages not supported\"");
         return -1;
     }
-    req.recognitionLanguages = langs;
 
     [handler performRequests:@[req] error:&err];
     if (err) {
@@ -416,6 +575,30 @@ static int handle_ocr(int client, NSDictionary *cmd)
     return 0;
 }
 
+static int handle_ocr_status(int client)
+{
+    pthread_mutex_lock(&g_tessMutex);
+    int loaded = zx_tess_load();
+    NSString *error = (loaded == 0) ? @"" : ([NSString stringWithUTF8String:g_tessError] ?: @"未知错误");
+    NSString *libTess = g_tessLibPath ?: @"";
+    NSString *libLept = g_tessLeptPath ?: @"";
+    NSString *dataDir = ZXTessDataDir() ?: @"";
+    NSArray *langs = ZXTessAvailableLanguages() ?: @[];
+    pthread_mutex_unlock(&g_tessMutex);
+
+    send_json_object(client, @{
+        @"type": @"status",
+        @"available": @(loaded == 0),
+        @"lib_tesseract": libTess,
+        @"lib_lept": libLept,
+        @"tessdata": dataDir,
+        @"langs": langs,
+        @"error": error
+    });
+    send_json_line(client, "done", NULL);
+    return 0;
+}
+
 static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
 {
     NSString *path = cmd[@"path"];
@@ -424,10 +607,10 @@ static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
 
     if (path.length == 0)
     {
-        send_json_object(client, @{ @"type": @"error", @"msg": @"missing path" });
+        send_json_object(client, @{ @"type": @"error", @"msg": @"缺图片路径" });
         return -1;
     }
-    if (langs.length == 0) langs = @"chi_sim+eng";
+    if (langs.length == 0) langs = @"chi_sim";
 
     if (zx_tess_load() != 0)
     {
@@ -436,7 +619,16 @@ static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
         return -1;
     }
 
-    void *api = zx_tess_api(langs.UTF8String);
+    char *picked = zx_tess_filter_langs(langs.UTF8String);
+    if (!picked)
+    {
+        send_json_object(client, @{ @"type": @"error",
+                                    @"msg": [NSString stringWithUTF8String:g_tessError] });
+        return -1;
+    }
+
+    void *api = zx_tess_api(picked);
+    free(picked);
     if (!api)
     {
         send_json_object(client, @{ @"type": @"error",
@@ -449,8 +641,8 @@ static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
     {
         BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:path];
         NSString *msg = exists
-            ? [NSString stringWithFormat:@"cannot read image (decode failed: %@)", path]
-            : [NSString stringWithFormat:@"cannot read image (not found: %@)", path];
+            ? [NSString stringWithFormat:@"图片读取失败（文件存在但解码失败）：%@", path]
+            : [NSString stringWithFormat:@"图片不存在：%@", path];
         send_json_object(client, @{ @"type": @"error", @"msg": msg });
         return -1;
     }
@@ -462,7 +654,7 @@ static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
 
     if (!text)
     {
-        send_json_object(client, @{ @"type": @"error", @"msg": @"ocr returned nothing" });
+        send_json_object(client, @{ @"type": @"error", @"msg": @"Tesseract 没有返回文本" });
         return -1;
     }
 
@@ -517,6 +709,8 @@ static void handle_client(int client)
                     handle_ocr(client, cmd);
                 } else if ([c isEqualToString:@"ocr_tess"]) {
                     handle_ocr_tess(client, cmd);
+                } else if ([c isEqualToString:@"ocr_status"]) {
+                    handle_ocr_status(client);
                 } else if ([c isEqualToString:@"ocr_warmup"]) {
                     zx_tess_warmup_async();
                     send_json_line(client, "done", NULL);

@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <Foundation/NSDistributedNotificationCenter.h>
 #include <TextRecognization/TextRecognizer.h>
+#import "TextRecognization/VKOcrManager.h"
 #include "UpdateCache.h"
 #include "Screen.h"
 #include "TemplateMatch.h"
@@ -37,6 +38,7 @@
 #include "FloatingMenu.h"
 #include "TapTestWindow.h"
 #import "FlowWindow.h"
+#import "FlowScript.h"
 
 extern CFRunLoopRef recordRunLoop;
 
@@ -295,6 +297,36 @@ void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef)
             else
             {
                 notifyClient((UInt8*)[[NSString stringWithFormat:@"0;;%@\r\n", text] UTF8String], writeStreamRef);
+            }
+        }
+    }
+    else if (taskType == TASK_OCR_CHECK)
+    {
+        @autoreleasepool {
+            NSDictionary *result = ZXOcrRunDiagnosis();
+            NSError *jsonErr = nil;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:result options:0 error:&jsonErr];
+            if (jsonErr) {
+                notifyClient((UInt8*)[[NSString stringWithFormat:@"-1;;JSON 序列化失败: %@", [jsonErr localizedDescription]] UTF8String], writeStreamRef);
+            } else {
+                NSMutableData *payload = [NSMutableData dataWithData:jsonData];
+                [payload appendBytes:"\r\n" length:2];
+                notifyClientData((UInt8 *)payload.bytes, (CFIndex)payload.length, writeStreamRef);
+            }
+        }
+    }
+    else if (taskType == TASK_STEP_DEFAULTS)
+    {
+        @autoreleasepool {
+            NSDictionary *result = [FlowScript stepDefaultsMetadata];
+            NSError *jsonErr = nil;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:result options:0 error:&jsonErr];
+            if (jsonErr) {
+                notifyClient((UInt8*)[[NSString stringWithFormat:@"-1;;JSON 序列化失败: %@", [jsonErr localizedDescription]] UTF8String], writeStreamRef);
+            } else {
+                NSMutableData *payload = [NSMutableData dataWithData:jsonData];
+                [payload appendBytes:"\r\n" length:2];
+                notifyClientData((UInt8 *)payload.bytes, (CFIndex)payload.length, writeStreamRef);
             }
         }
     }

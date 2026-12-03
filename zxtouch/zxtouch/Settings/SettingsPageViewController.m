@@ -76,15 +76,20 @@ static UIImage *ZXSettingsSymbol(NSString *name) {
 @interface ZXClickTestViewController : UIViewController
 @end
 
+// 可视化脚本「新建步骤默认值」：字段表由插件侧的 56 命令给，这里只负责显示和改值
+@interface ZXStepDefaultsViewController : UIViewController
+@end
+
 #pragma mark - Python 依赖检测结果浮窗（加宽 / 居左 / 结论置顶 / 不显示长路径）
 
-@interface ZXPythonCheckPanel : UIViewController
+@interface ZXDiagnosisPanel : UIViewController
 @property (nonatomic, copy) NSString *fullReport;
+@property (nonatomic, copy) NSString *titleText;
 - (void)setVerdict:(NSString *)verdict usable:(BOOL)usable;
 - (void)setBodyText:(NSString *)body;
 @end
 
-@implementation ZXPythonCheckPanel
+@implementation ZXDiagnosisPanel
 {
     UIView *_card;
     UILabel *_titleLabel;
@@ -115,7 +120,7 @@ static UIImage *ZXSettingsSymbol(NSString *name) {
     [self.view addSubview:_card];
 
     _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _titleLabel.text = @"Python 依赖检测";
+    _titleLabel.text = self.titleText.length ? self.titleText : @"检测结果";
     _titleLabel.font = [UIFont boldSystemFontOfSize:18];
     _titleLabel.textColor = [UIColor whiteColor];
     _titleLabel.textAlignment = NSTextAlignmentLeft;
@@ -652,6 +657,7 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
     if ([title containsString:@"注册表"]) return @"list.bullet.rectangle";
     if ([title containsString:@"外观"]) return @"circle.lefthalf.filled";
     if ([title containsString:@"调试"]) return @"wrench.and.screwdriver";
+    if ([title containsString:@"文字识别"] || [title containsString:@"OCR"]) return @"text.viewfinder";
     if ([title containsString:@"检测更新"]) return @"arrow.down.circle";
     if ([title containsString:@"交流"] || [title containsString:@"声明"]) return @"doc.text";
     if ([title containsString:@"小新"]) return @"info.circle";
@@ -734,7 +740,10 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"点击测试", @"secondary_title": @"记录点击位置、次数与点击频率", @"row_click_handler": NSStringFromSelector(@selector(handleClickTestTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"悬浮窗调试", @"secondary_title": @"查看当前位置/方向/变换矩阵等", @"row_click_handler": NSStringFromSelector(@selector(handleDebugFloatWindowTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"屏幕坐标测试", @"secondary_title": @"点四角验证映射；左下角「测偏移」量注入精度", @"row_click_handler": NSStringFromSelector(@selector(handleTapTestWindowTap:))},
-            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"Python 依赖检测", @"secondary_title": @"检查 python3 是否存在、能否运行、模块路径", @"row_click_handler": NSStringFromSelector(@selector(handlePythonCheckTap:))}
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"Python 依赖检测", @"secondary_title": @"检查 python3 是否存在、能否运行、模块路径", @"row_click_handler": NSStringFromSelector(@selector(handlePythonCheckTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"文字识别引擎", @"secondary_title": [self ocrEngineSummary], @"row_click_handler": NSStringFromSelector(@selector(handleOcrEngineTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"OCR 自检", @"secondary_title": @"检查引擎是否可用，并识别当前屏幕画面", @"row_click_handler": NSStringFromSelector(@selector(handleOcrCheckTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"新建步骤默认值", @"secondary_title": @"可视化脚本新建步骤时的初始值，所有脚本共用", @"row_click_handler": NSStringFromSelector(@selector(handleStepDefaultsTap:))}
         ],
         @[
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"检测更新", @"secondary_title": [NSString stringWithFormat:@"当前版本 v%@，点击检查是否有新版本", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""], @"row_click_handler": NSStringFromSelector(@selector(handleUpdateCheckTap:))},
@@ -806,7 +815,10 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"点击测试", @"secondary_title": @"记录点击位置、次数与点击频率", @"row_click_handler": NSStringFromSelector(@selector(handleClickTestTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"悬浮窗调试", @"secondary_title": @"查看当前位置/方向/变换矩阵等", @"row_click_handler": NSStringFromSelector(@selector(handleDebugFloatWindowTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"屏幕坐标测试", @"secondary_title": @"点四角验证映射；左下角「测偏移」量注入精度", @"row_click_handler": NSStringFromSelector(@selector(handleTapTestWindowTap:))},
-            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"Python 依赖检测", @"secondary_title": @"检查 python3 是否存在、能否运行、模块路径", @"row_click_handler": NSStringFromSelector(@selector(handlePythonCheckTap:))}
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"Python 依赖检测", @"secondary_title": @"检查 python3 是否存在、能否运行、模块路径", @"row_click_handler": NSStringFromSelector(@selector(handlePythonCheckTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"文字识别引擎", @"secondary_title": [self ocrEngineSummary], @"row_click_handler": NSStringFromSelector(@selector(handleOcrEngineTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"OCR 自检", @"secondary_title": @"检查引擎是否可用，并识别当前屏幕画面", @"row_click_handler": NSStringFromSelector(@selector(handleOcrCheckTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"新建步骤默认值", @"secondary_title": @"可视化脚本新建步骤时的初始值，所有脚本共用", @"row_click_handler": NSStringFromSelector(@selector(handleStepDefaultsTap:))}
         ],
         @[
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"检测更新", @"secondary_title": [NSString stringWithFormat:@"当前版本 v%@，点击检查是否有新版本", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""], @"row_click_handler": NSStringFromSelector(@selector(handleUpdateCheckTap:))},
@@ -1098,6 +1110,197 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
     }
 }
 
+#pragma mark - 新建步骤默认值
+
+- (void)handleStepDefaultsTap:(TableViewCellWithEntry *)cell {
+    ZXStepDefaultsViewController *vc = [[ZXStepDefaultsViewController alloc] init];
+    vc.title = @"新建步骤默认值";
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+#pragma mark - 文字识别：引擎选择 + 自检
+
+static NSString *ZXOcrEngineDisplayName(NSString *key) {
+    return [key isEqualToString:@"tesseract"] ? @"Tesseract（离线）" : @"系统 Vision";
+}
+
+- (NSString *)ocrEngineSummary {
+    NSString *key = [configManager getValueFromKey:@"ocr_engine"];
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) key = @"vision";
+    return [NSString stringWithFormat:@"当前：%@", ZXOcrEngineDisplayName(key)];
+}
+
+- (void)handleOcrEngineTap:(TableViewCellWithEntry *)cell {
+    NSString *current = [configManager getValueFromKey:@"ocr_engine"];
+    if (![current isKindOfClass:[NSString class]] || current.length == 0) current = @"vision";
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"文字识别引擎"
+        message:@"脚本里的「识字」用哪个引擎。选了哪个就只用哪个，不会自动换；跑不起来点下面的「OCR 自检」看原因。"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+
+    for (NSString *key in @[@"vision", @"tesseract"]) {
+        NSString *title = ZXOcrEngineDisplayName(key);
+        if ([key isEqualToString:current]) title = [title stringByAppendingString:@" ✓"];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self setOcrEngine:key];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = cell ?: self.view;
+        sheet.popoverPresentationController.sourceRect = cell ? cell.bounds
+            : CGRectMake(self.view.bounds.size.width / 2.0, self.view.bounds.size.height / 2.0, 1, 1);
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)setOcrEngine:(NSString *)key {
+    [[NSFileManager defaultManager] createDirectoryAtPath:[SPRINGBOARD_CONFIG_PATH stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    [configManager updateKey:@"ocr_engine" forValue:key];
+    [configManager save];
+    [self reloadSettingsModel];
+
+    NSString *hint = [key isEqualToString:@"tesseract"]
+        ? @"Tesseract 在本地守护进程里跑，完全不依赖系统 Vision；认不准时可以换语言，或改回系统 Vision。"
+        : @"系统 Vision 由 iOS 自带，速度快、中文准；个别精简系统上用不了，那就换成 Tesseract。";
+    [Util showAlertBoxWithOneOption:self
+                              title:[NSString stringWithFormat:@"已切换为 %@", ZXOcrEngineDisplayName(key)]
+                            message:hint
+                       buttonString:@"好的"];
+}
+
+- (void)handleOcrCheckTap:(TableViewCellWithEntry *)cell {
+    ZXDiagnosisPanel *panel = [[ZXDiagnosisPanel alloc] init];
+    panel.titleText = @"OCR 引擎自检";
+    [self presentViewController:panel animated:YES completion:nil];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        Socket *socket = [[Socket alloc] init];
+        BOOL ok = ([socket connect:@"127.0.0.1" byPort:6000] == 0);
+        if (ok) {
+            [socket setTimeout:60];
+            [socket send:@"55\r\n"];
+        }
+        NSString *raw = ok ? [socket recvUntilCRLF] : nil;
+        if (ok) [socket close];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSMutableString *panelText = [NSMutableString string];
+            NSMutableString *full = [NSMutableString string];
+            NSString *verdict = @"正在检测…";
+            BOOL usable = NO;
+
+            [full appendFormat:@"时间：%@\n", [NSDate date]];
+            [full appendFormat:@"App：小新Lap v%@\n",
+             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"];
+
+            if (!ok) {
+                [panel setVerdict:@"❌ 连不上 SpringBoard" usable:NO];
+                [panel setBodyText:@"无法连接 SpringBoard 进程（Socket 失败）。\n请确认连点器已安装，并已重启桌面。"];
+                return;
+            }
+            if (raw.length == 0) {
+                [panel setVerdict:@"❌ tweak 没有返回" usable:NO];
+                [panel setBodyText:@"没收到 OCR 检测结果。\n请确认连点器 tweak 已在 SpringBoard 中生效。"];
+                return;
+            }
+
+            NSString *jsonStr = raw;
+            if ([jsonStr hasSuffix:@"\r\n"]) jsonStr = [jsonStr substringToIndex:jsonStr.length - 2];
+            NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:[jsonStr dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]
+                                                                options:0 error:NULL];
+            if (![dict isKindOfClass:[NSDictionary class]]) {
+                [panel setVerdict:@"❌ 返回数据解析失败" usable:NO];
+                [panel setBodyText:[NSString stringWithFormat:@"原始返回：\n%@", raw]];
+                return;
+            }
+
+            NSString *engine = [dict[@"engine"] isKindOfClass:[NSString class]] ? dict[@"engine"] : @"vision";
+            NSString *engineName = [dict[@"engine_name"] isKindOfClass:[NSString class]] ? dict[@"engine_name"] : ZXOcrEngineDisplayName(engine);
+            NSDictionary *vision = [dict[@"vision"] isKindOfClass:[NSDictionary class]] ? dict[@"vision"] : @{};
+            NSDictionary *tess = [dict[@"tesseract"] isKindOfClass:[NSDictionary class]] ? dict[@"tesseract"] : @{};
+
+            BOOL runOK = [dict[@"ok"] boolValue];
+            NSInteger lineCount = [dict[@"line_count"] integerValue];
+            NSArray *lines = [dict[@"lines"] isKindOfClass:[NSArray class]] ? dict[@"lines"] : @[];
+            NSString *runError = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : nil;
+            BOOL visionOK = [vision[@"available"] boolValue];
+            BOOL tessOK = [tess[@"available"] boolValue];
+
+            usable = runOK && lineCount > 0;
+            if (!runOK) verdict = [NSString stringWithFormat:@"❌ OCR 失败（%@）", engineName];
+            else if (lineCount == 0) verdict = @"⚠️ 引擎能跑，但这一屏没认出文字";
+            else verdict = [NSString stringWithFormat:@"✅ OCR 正常（%@）", engineName];
+
+            [panelText appendFormat:@"【当前引擎】%@\n", engineName];
+            if (runOK) {
+                [panelText appendFormat:@"【识别】✅ 成功：%ld 行，用时 %@ ms\n", (long)lineCount, dict[@"elapsed_ms"] ?: @"?"];
+                if (lines.count > 0) {
+                    [panelText appendString:@"\n预览：\n"];
+                    NSInteger show = MIN((NSInteger)lines.count, 6);
+                    for (NSInteger i = 0; i < show; i++) {
+                        [panelText appendFormat:@"%@\n", lines[i]];
+                    }
+                    if ((NSInteger)lines.count > show) [panelText appendFormat:@"…（共 %ld 行）\n", (long)lines.count];
+                } else {
+                    [panelText appendString:@"\n这一屏没有文字：对着有字的界面再测一次。\n"];
+                }
+            } else {
+                [panelText appendFormat:@"【识别】❌ %@\n", runError.length ? runError : @"未知错误"];
+            }
+
+            [panelText appendString:@"\n【引擎状态】\n"];
+            if (visionOK) {
+                [panelText appendFormat:@"系统 Vision：✅ 可用（%@ 种语言%@）\n",
+                 vision[@"language_count"] ?: @"?",
+                 [vision[@"supports_zh"] boolValue] ? @"，含中文" : @"，无中文"];
+            } else {
+                [panelText appendFormat:@"系统 Vision：❌ %@\n", vision[@"error"] ?: @"不可用"];
+            }
+            if (tessOK) {
+                NSArray *langs = [tess[@"langs"] isKindOfClass:[NSArray class]] ? tess[@"langs"] : @[];
+                [panelText appendFormat:@"Tesseract：✅ 已安装（语言：%@）\n",
+                 langs.count ? [langs componentsJoinedByString:@","] : @"无"];
+            } else {
+                [panelText appendFormat:@"Tesseract：❌ %@\n", tess[@"error"] ?: @"不可用"];
+            }
+
+            if (!runOK) {
+                [panelText appendString:@"\n"];
+                if ([engine isEqualToString:@"tesseract"] && !tessOK) {
+                    [panelText appendString:@"建议：这台机器上 Tesseract 装不起来，先在「文字识别引擎」里改回系统 Vision。\n"];
+                } else if ([engine isEqualToString:@"vision"] && !visionOK) {
+                    [panelText appendString:@"建议：系统 Vision 不可用，先在「文字识别引擎」里换成 Tesseract。\n"];
+                } else if ([engine isEqualToString:@"tesseract"] && tessOK) {
+                    [panelText appendString:@"建议：引擎在，但语言数据或图片有问题，把这份结果发群里。\n"];
+                } else {
+                    [panelText appendString:@"建议：先跑一次「Python 依赖检测」，确认 zxrunner 守护进程是否在运行。\n"];
+                }
+            }
+
+            NSArray *tessLangs = [tess[@"langs"] isKindOfClass:[NSArray class]] ? tess[@"langs"] : @[];
+            [full appendFormat:@"引擎：%@（配置项 ocr_engine=%@）\n", engineName, engine];
+            [full appendFormat:@"配置：%@\n", dict[@"config_path"] ?: @"?"];
+            [full appendFormat:@"方向：%@\n", dict[@"orientation"] ?: @"?"];
+            [full appendFormat:@"用时：%@ ms\n", dict[@"elapsed_ms"] ?: @"?"];
+            [full appendFormat:@"结果：%@\n", runOK ? [NSString stringWithFormat:@"成功 %ld 行", (long)lineCount] : (runError ?: @"失败")];
+            [full appendFormat:@"\n[系统 Vision]\n可用=%@ 版本=%@ 语言数=%@ 错误=%@\n",
+             vision[@"available"] ?: @"?", vision[@"revision"] ?: @"?",
+             vision[@"language_count"] ?: @"?", vision[@"error"] ?: @"-"];
+            [full appendFormat:@"\n[Tesseract]\n可用=%@\n库=%@\nlept=%@\n数据目录=%@\n语言=%@\n错误=%@\n",
+             tess[@"available"] ?: @"?", tess[@"lib_tesseract"] ?: @"?", tess[@"lib_lept"] ?: @"?",
+             tess[@"tessdata"] ?: @"?", [tessLangs componentsJoinedByString:@","], tess[@"error"] ?: @"-"];
+            if (lines.count > 0) [full appendFormat:@"\n[识别全文]\n%@\n", [lines componentsJoinedByString:@"\n"]];
+
+            panel.fullReport = full;
+            [panel setVerdict:verdict usable:usable];
+            [panel setBodyText:panelText];
+        });
+    });
+}
+
 - (void)handleAppearanceChanged:(UISegmentedControl *)seg {
     // 段序 深色 / 浅色 / 跟随系统 对应 UIUserInterfaceStyle 2 / 1 / 0
     UIUserInterfaceStyle mode = (UIUserInterfaceStyle)(2 - seg.selectedSegmentIndex);
@@ -1149,7 +1352,8 @@ static NSString *ZXExitText(id value) {
 
 
 - (void)handlePythonCheckTap:(TableViewCellWithEntry*)cell {
-    ZXPythonCheckPanel *panel = [[ZXPythonCheckPanel alloc] init];
+    ZXDiagnosisPanel *panel = [[ZXDiagnosisPanel alloc] init];
+    panel.titleText = @"Python 依赖检测";
     [self presentViewController:panel animated:YES completion:nil];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -2324,6 +2528,254 @@ static const CFTimeInterval kZXInkFreqWin = 3.0;
     _countLabel.frame = CGRectMake(0, top, w, 84.0);
     _coordLabel.frame = CGRectMake(0, CGRectGetMaxY(_countLabel.frame) + 4.0, w, 18.0);
     _freqLabel.frame = CGRectMake(0, CGRectGetMaxY(_coordLabel.frame) + 2.0, w, 18.0);
+}
+
+@end
+
+#pragma mark - 新建步骤默认值（可视化脚本，全局生效）
+
+/*
+ 可视化脚本里「新建步骤」的初始值。以前存在每个脚本自己的 flow.plist（StepDefaults），
+ 换脚本就得重设一遍；现在统一存 config.plist 的 step_defaults，所有脚本共用一套。
+
+ 字段表不在这里维护：插件侧的 56 命令把 [FlowScript allStepTypes] 的字段原样吐成 JSON，
+ 这里只负责显示和改值，两边不会各写一份、各错一半。
+ */
+@implementation ZXStepDefaultsViewController
+{
+    UITableView         *_table;
+    UILabel             *_statusLabel;
+    NSArray             *_types;
+    NSMutableDictionary *_defaults;   // kind -> key -> value
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+
+    _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.rowHeight = 46.0;
+    _table.hidden = YES;
+    [self.view addSubview:_table];
+
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _statusLabel.text = @"正在读取字段表…";
+    _statusLabel.font = [UIFont systemFontOfSize:14];
+    _statusLabel.textColor = [UIColor secondaryLabelColor];
+    _statusLabel.numberOfLines = 0;
+    _statusLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:_statusLabel];
+
+    _defaults = [NSMutableDictionary dictionary];
+    [self loadMetadata];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat top = self.view.safeAreaInsets.top;
+    CGFloat bottom = self.view.safeAreaInsets.bottom;
+    _table.frame = CGRectMake(0, top, self.view.bounds.size.width,
+                              self.view.bounds.size.height - top - bottom);
+    _statusLabel.frame = CGRectMake(24, top + 80, self.view.bounds.size.width - 48, 80);
+}
+
+- (void)loadMetadata {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        Socket *socket = [[Socket alloc] init];
+        BOOL connected = ([socket connect:@"127.0.0.1" byPort:6000] == 0);
+        NSString *raw = nil;
+        if (connected) {
+            [socket setTimeout:20];
+            [socket send:@"56\r\n"];
+            raw = [socket recvUntilCRLF];
+            [socket close];
+        }
+        NSDictionary *json = nil;
+        if (raw.length > 0) {
+            NSString *text = raw;
+            if ([text hasSuffix:@"\r\n"]) text = [text substringToIndex:text.length - 2];
+            json = [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding]
+                                                   options:0 error:NULL];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyMetadata:json connected:connected];
+        });
+    });
+}
+
+- (void)applyMetadata:(NSDictionary *)json connected:(BOOL)connected {
+    if (![json isKindOfClass:[NSDictionary class]] || ![json[@"types"] isKindOfClass:[NSArray class]]) {
+        _statusLabel.text = connected
+            ? @"读不到字段表。请确认插件是当前版本（重启桌面后再试）。"
+            : @"连不上 SpringBoard。先确认连点器插件已生效，再回来改。";
+        _statusLabel.hidden = NO;
+        _table.hidden = YES;
+        return;
+    }
+    _types = json[@"types"];
+
+    ConfigManager *manager = [[ConfigManager alloc] initWithPath:SPRINGBOARD_CONFIG_PATH];
+    id saved = [manager getValueFromKey:@"step_defaults"];
+    _defaults = [saved isKindOfClass:[NSDictionary class]] ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+
+    _statusLabel.hidden = YES;
+    _table.hidden = NO;
+    _table.tableHeaderView = [self makeHeaderView];
+    [_table reloadData];
+}
+
+- (UIView *)makeHeaderView {
+    CGFloat width = self.view.bounds.size.width;
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(20, 8, width - 40, 10)];
+    label.text = @"这里改的是「以后新建的步骤」的初始值，所有可视化脚本共用。已有步骤不会被改。留空 = 用内置默认值。";
+    label.font = [UIFont systemFontOfSize:12];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.numberOfLines = 0;
+    CGRect rect = [label.text boundingRectWithSize:CGSizeMake(width - 40, CGFLOAT_MAX)
+                                           options:NSStringDrawingUsesLineFragmentOrigin
+                                        attributes:@{ NSFontAttributeName: label.font } context:nil];
+    label.frame = CGRectMake(20, 8, width - 40, ceil(rect.size.height));
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, label.frame.size.height + 16)];
+    [header addSubview:label];
+    return header;
+}
+
+#pragma mark 取值 / 存值
+
+- (NSDictionary *)savedDefaultsForKind:(NSString *)kind {
+    id one = _defaults[kind];
+    return [one isKindOfClass:[NSDictionary class]] ? one : nil;
+}
+
+- (id)valueForField:(NSDictionary *)field type:(NSDictionary *)type {
+    id value = [self savedDefaultsForKind:type[@"kind"]][field[@"key"]];
+    return value ?: field[@"default"];
+}
+
+- (NSString *)rawTextForValue:(id)value {
+    if ([value isKindOfClass:[NSNumber class]]) {
+        double d = [value doubleValue];
+        if (d == floor(d) && fabs(d) < 1e15) return [NSString stringWithFormat:@"%.0f", d];
+        return [NSString stringWithFormat:@"%g", d];
+    }
+    return [NSString stringWithFormat:@"%@", value ?: @""];
+}
+
+- (NSString *)displayForField:(NSDictionary *)field type:(NSDictionary *)type {
+    id value = [self valueForField:field type:type];
+    NSArray *choices = [field[@"choices"] isKindOfClass:[NSArray class]] ? field[@"choices"] : nil;
+    if (choices.count > 0) {
+        for (NSDictionary *choice in choices) {
+            if ([[choice[@"value"] description] isEqualToString:[value description]]) return choice[@"title"];
+        }
+        return [NSString stringWithFormat:@"%@", choices.firstObject[@"title"] ?: @""];
+    }
+    NSString *text = [self rawTextForValue:value];
+    return text.length ? text : @"（空）";
+}
+
+- (void)setValue:(id)value forField:(NSDictionary *)field type:(NSDictionary *)type {
+    NSString *kind = type[@"kind"];
+    NSString *key = field[@"key"];
+    NSMutableDictionary *one = [[self savedDefaultsForKind:kind] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (value == nil) [one removeObjectForKey:key];
+    else one[key] = value;
+    _defaults[kind] = one;
+
+    ConfigManager *manager = [[ConfigManager alloc] initWithPath:SPRINGBOARD_CONFIG_PATH];
+    [manager updateKey:@"step_defaults" forValue:_defaults];
+    [manager save];
+    [_table reloadData];
+}
+
+#pragma mark 表格
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)_types.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return _types[(NSUInteger)section][@"title"];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    NSArray *fields = _types[(NSUInteger)section][@"fields"];
+    return (NSInteger)fields.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *identifier = @"ZXStepDefaultCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:identifier];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.font = [UIFont systemFontOfSize:15];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:14];
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    }
+    NSDictionary *type = _types[(NSUInteger)indexPath.section];
+    NSDictionary *field = type[@"fields"][(NSUInteger)indexPath.row];
+    cell.textLabel.text = field[@"title"];
+    cell.detailTextLabel.text = [self displayForField:field type:type];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *type = _types[(NSUInteger)indexPath.section];
+    NSDictionary *field = type[@"fields"][(NSUInteger)indexPath.row];
+    NSArray *choices = [field[@"choices"] isKindOfClass:[NSArray class]] ? field[@"choices"] : nil;
+
+    if (choices.count > 0) {
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:field[@"title"]
+                                                                      message:nil
+                                                               preferredStyle:UIAlertControllerStyleActionSheet];
+        id current = [self valueForField:field type:type];
+        for (NSDictionary *choice in choices) {
+            NSString *title = [NSString stringWithFormat:@"%@", choice[@"title"] ?: @""];
+            if ([[choice[@"value"] description] isEqualToString:[current description]]) {
+                title = [title stringByAppendingString:@" ✓"];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [self setValue:choice[@"value"] forField:field type:type];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        sheet.popoverPresentationController.sourceView = tableView;
+        sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
+        [self presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:field[@"title"]
+                                                                  message:@"留空 = 用内置默认值"
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    BOOL integer = [field[@"integer"] boolValue];
+    BOOL numeric = [field[@"numeric"] boolValue];
+    NSString *raw = [self rawTextForValue:[self valueForField:field type:type]];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.text = raw;
+        textField.keyboardType = integer ? UIKeyboardTypeNumbersAndPunctuation
+                                : (numeric ? UIKeyboardTypeDecimalPad : UIKeyboardTypeDefault);
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *text = [alert.textFields.firstObject.text
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length == 0) {
+            [self setValue:nil forField:field type:type];
+        } else if (integer) {
+            [self setValue:@((NSInteger)llround(text.doubleValue)) forField:field type:type];
+        } else if (numeric) {
+            [self setValue:@(text.doubleValue) forField:field type:type];
+        } else {
+            [self setValue:text forField:field type:type];
+        }
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end
