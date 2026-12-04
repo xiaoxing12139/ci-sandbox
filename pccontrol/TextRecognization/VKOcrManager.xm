@@ -49,13 +49,27 @@ NSString *ZXOcrEngineKey(void)
     id value = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"ocr_engine"] : nil;
     NSString *key = [value isKindOfClass:[NSString class]] ? [value lowercaseString] : @"";
     if ([key isEqualToString:ZX_OCR_ENGINE_TESSERACT]) return ZX_OCR_ENGINE_TESSERACT;
+    if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_BAIDU]) return ZX_OCR_ENGINE_CLOUD_BAIDU;
+    if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_TENCENT]) return ZX_OCR_ENGINE_CLOUD_TENCENT;
+    if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_ALIYUN]) return ZX_OCR_ENGINE_CLOUD_ALIYUN;
     return ZX_OCR_ENGINE_VISION;
 }
 
 NSString *ZXOcrEngineName(NSString *key)
 {
     if ([key isEqualToString:ZX_OCR_ENGINE_TESSERACT]) return @"Tesseract（离线）";
+    if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_BAIDU]) return @"云 OCR（百度）";
+    if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_TENCENT]) return @"云 OCR（腾讯）";
+    if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_ALIYUN]) return @"云 OCR（阿里）";
     return @"系统 Vision";
+}
+
+NSDictionary *ZXOcrCloudConfig(NSString *key)
+{
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:ZX_OCR_CONFIG_PATH];
+    NSDictionary *all = [cfg[@"ocr_cloud"] isKindOfClass:[NSDictionary class]] ? cfg[@"ocr_cloud"] : nil;
+    NSDictionary *one = [all[key] isKindOfClass:[NSDictionary class]] ? all[key] : nil;
+    return one ?: @{};
 }
 
 #pragma mark - zxrunner 通信
@@ -203,8 +217,11 @@ NSDictionary *ZXOcrTesseractStatus(void)
 @interface VKOcrManager ()
 - (NSString *)recognizeWithVision:(NSError **)error;
 - (NSString *)recognizeWithTesseract:(NSError **)error;
+- (NSString *)recognizeWithCloud:(NSString *)engine error:(NSError **)error;
 - (NSString *)tesseractLanguages;
 - (void)prepareVisionRequest;
+- (NSString *)prepareImageForEngine:(NSString *)engine scale:(CGFloat *)scaleOut psm:(int *)psmOut error:(NSError **)error;
+- (NSString *)joinOcrResponses:(NSArray *)responses scale:(CGFloat)scale;
 @end
 
 @implementation VKOcrManager
@@ -336,14 +353,23 @@ NSDictionary *ZXOcrTesseractStatus(void)
     cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeTranslation(-sourceRect.origin.x, -cropY)];
 
     CGFloat longSide = MAX(w, h);
+    CGFloat shortSide = MIN(w, h);
     CGFloat scale = 1.0;
     if (longSide > 1600.0)
     {
-        scale = 1600.0 / longSide;      // 整屏识别时压一下，省内存和时间
+        scale = 1600.0 / longSide;
     }
-    else if (longSide > 0 && longSide < 240.0)
+    else if (shortSide < 80.0)
     {
-        scale = 2.0;                    // 小块放大，小字更容易被框出来
+        scale = 4.0;
+    }
+    else if (shortSide < 160.0)
+    {
+        scale = 3.0;
+    }
+    else if (shortSide < 320.0)
+    {
+        scale = 2.0;
     }
     if (scale != 1.0)
     {
@@ -401,9 +427,13 @@ NSDictionary *ZXOcrTesseractStatus(void)
         {
             text = [self recognizeWithTesseract:&engineError];
         }
-        else
+        else if ([engine isEqualToString:ZX_OCR_ENGINE_VISION])
         {
             text = [self recognizeWithVision:&engineError];
+        }
+        else
+        {
+            text = [self recognizeWithCloud:engine error:&engineError];
         }
     }
     @catch (NSException *e)
@@ -450,7 +480,7 @@ NSDictionary *ZXOcrTesseractStatus(void)
     if (!requestClass)
     {
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
-                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;本机系统没有 Vision 文字识别（iOS 13 以下不支持），请在设置里改用 Tesseract\r\n"}];
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;本机系统没有 Vision 文字识别（iOS 13 以下不支持）。请到 设置 → 文字识别引擎 自行改用 Tesseract 或云 OCR（不会自动切换）。\r\n"}];
         return nil;
     }
 
@@ -469,6 +499,7 @@ NSDictionary *ZXOcrTesseractStatus(void)
     }
 
     NSError *err = nil;
+    NSMutableArray *attemptErrors = [NSMutableArray array];
 
     for (NSNumber *rev in revisions)
     {
@@ -503,8 +534,10 @@ NSDictionary *ZXOcrTesseractStatus(void)
         }
         else if (supported.count)
         {
-            // 用户选的语言这一版不支持（比如旧系统的日文/韩文），退回中文，
-            // 别让「不认识的语言」把整个请求搞成失败。
+            if ([request respondsToSelector:NSSelectorFromString(@"setAutomaticallyDetectsLanguage:")])
+            {
+                [request setValue:@NO forKey:@"automaticallyDetectsLanguage"];
+            }
             for (NSString *s in supported)
             {
                 if ([s hasPrefix:@"zh"]) { request.recognitionLanguages = @[s]; break; }
@@ -529,14 +562,16 @@ NSDictionary *ZXOcrTesseractStatus(void)
                        err, (int)request.revision, (int)requestResult.results.count]);
 
         if (!err) break;
+        [attemptErrors addObject:[NSString stringWithFormat:@"rev %d: %@", (int)[rev integerValue], err.localizedDescription ?: @"未知错误"]];
         NSLog(@"com.zjx.springboard: ocr revision %d failed. %@", (int)[rev integerValue], err);
     }
 
     if (err)
     {
+        NSString *detail = [attemptErrors componentsJoinedByString:@" | "];
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
                                             userInfo:@{NSLocalizedDescriptionKey:
-                                                           [NSString stringWithFormat:@"-1;;系统 Vision 识别失败：%@（可在设置 → 文字识别引擎 改用 Tesseract）\r\n", err.localizedDescription]}];
+                                                           [NSString stringWithFormat:@"-1;;系统 Vision 识别失败：%@。请到 设置 → 文字识别引擎 自行改用 Tesseract 或云 OCR（不会自动切换）。\r\n", detail]}];
         return nil;
     }
 
@@ -596,65 +631,112 @@ NSDictionary *ZXOcrTesseractStatus(void)
     return [mapped componentsJoinedByString:@"+"];
 }
 
-- (NSString *)recognizeWithTesseract:(NSError **)error
+- (NSString *)prepareImageForEngine:(NSString *)engine scale:(CGFloat *)scaleOut psm:(int *)psmOut error:(NSError **)error
 {
     if (!sourceImage)
     {
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
-                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：无法获取屏幕图像\r\n"}];
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别失败：无法获取屏幕图像\r\n"}];
         return nil;
     }
-
-    NSString *folder = @"/var/mobile/Library/ZXTouch/cache";
-    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
-
-    NSString *tag = [NSString stringWithFormat:@"ocr_%d_%u", (int)getpid(), arc4random()];
-    NSString *imagePath = [folder stringByAppendingPathComponent:[tag stringByAppendingString:@".png"]];
 
     CGRect area = sourceRect;
     if (area.size.width <= 0 || area.size.height <= 0)
     {
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
-                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：识别区域为空\r\n"}];
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别失败：识别区域为空\r\n"}];
         return nil;
     }
 
     CGFloat sourceHeight = sourceImage.extent.size.height;
     CGFloat cropY = sourceHeight - area.origin.y - area.size.height;
     CIImage *cropped = [sourceImage imageByCroppingToRect:CGRectMake(area.origin.x, cropY, area.size.width, area.size.height)];
+    cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeTranslation(-area.origin.x, -cropY)];
 
-    // 小字放大交给 tesseract，它对 8~15px 的字基本无能为力
-    CGFloat upscale = 1.0;
+    CGFloat longSide = MAX(area.size.width, area.size.height);
     CGFloat shortSide = MIN(area.size.width, area.size.height);
-    if (shortSide < 60.0) upscale = 3.0;
-    else if (shortSide < 160.0) upscale = 2.0;
-    if (upscale != 1.0)
+    CGFloat scale = 1.0;
+    if (longSide > 1600.0) scale = 1600.0 / longSide;
+    else if (shortSide < 60.0) scale = 3.0;
+    else if (shortSide < 160.0) scale = 2.0;
+    if (scale != 1.0)
     {
-        cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeScale(upscale, upscale)];
+        cropped = [cropped imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
     }
 
     CGImageRef cgImage = [ZXOcrCIContext() createCGImage:cropped fromRect:cropped.extent];
     if (!cgImage)
     {
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
-                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：无法生成识别用图片\r\n"}];
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别失败：无法生成识别用图片\r\n"}];
         return nil;
     }
-    NSData *png = UIImagePNGRepresentation([[UIImage alloc] initWithCGImage:cgImage]);
+    CGFloat quality = [engine hasPrefix:@"cloud_"] ? 0.75 : 0.88;
+    NSData *imageData = UIImageJPEGRepresentation([[UIImage alloc] initWithCGImage:cgImage], quality);
     CGImageRelease(cgImage);
-    if (!png || ![png writeToFile:imagePath atomically:YES])
+
+    NSString *folder = @"/var/mobile/Library/ZXTouch/cache";
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *name = [NSString stringWithFormat:@"ocr_%d_%u.jpg", (int)getpid(), arc4random()];
+    NSString *imagePath = [folder stringByAppendingPathComponent:name];
+    if (!imageData || ![imageData writeToFile:imagePath atomically:YES])
     {
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
-                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别（Tesseract）失败：无法写入临时图片\r\n"}];
+                                            userInfo:@{NSLocalizedDescriptionKey:@"-1;;文字识别失败：无法写入临时图片\r\n"}];
         return nil;
     }
+
+    if (scaleOut) *scaleOut = scale;
+    if (psmOut) *psmOut = (longSide / MAX(shortSide, 1.0) > 4.0 || shortSide < 40.0) ? 7 : 6;
+    return imagePath;
+}
+
+- (NSString *)joinOcrResponses:(NSArray *)responses scale:(CGFloat)scale
+{
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *resp in responses)
+    {
+        if (![resp[@"type"] isEqualToString:@"lines"]) continue;
+        NSArray *lines = resp[@"data"];
+        if (![lines isKindOfClass:[NSArray class]]) continue;
+        for (id item in lines)
+        {
+            NSString *text = nil;
+            CGFloat x = 0, y = 0, w = 0, h = 0;
+            if ([item isKindOfClass:[NSString class]])
+            {
+                text = item;
+            }
+            else if ([item isKindOfClass:[NSDictionary class]])
+            {
+                text = item[@"text"];
+                x = [item[@"x"] floatValue] / scale;
+                y = [item[@"y"] floatValue] / scale;
+                w = [item[@"w"] floatValue] / scale;
+                h = [item[@"h"] floatValue] / scale;
+            }
+            if (text.length == 0) continue;
+            [result addObject:[NSString stringWithFormat:@"%@,,%d,,%d,,%d,,%d",
+                               text, (int)lroundf(x), (int)lroundf(y), (int)lroundf(w), (int)lroundf(h)]];
+        }
+    }
+    return [result componentsJoinedByString:@";;"];
+}
+
+- (NSString *)recognizeWithTesseract:(NSError **)error
+{
+    CGFloat scale = 1.0;
+    int psm = 6;
+    NSString *imagePath = [self prepareImageForEngine:ZX_OCR_ENGINE_TESSERACT scale:&scale psm:&psm error:error];
+    if (!imagePath) return nil;
 
     NSString *execError = nil;
     NSArray *responses = ZXRunnerRequestWithTimeout(@{
         @"cmd": @"ocr_tess",
         @"path": imagePath,
         @"langs": [self tesseractLanguages],
-        @"psm": @6
+        @"psm": @(psm),
+        @"scale": @(scale)
     }, 30.0, &execError);
 
     [[NSFileManager defaultManager] removeItemAtPath:imagePath error:NULL];
@@ -665,24 +747,53 @@ NSDictionary *ZXOcrTesseractStatus(void)
         ZXOcrDebugLog([NSString stringWithFormat:@"tesseract failed reason=%@", reason]);
         if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
                                             userInfo:@{NSLocalizedDescriptionKey:
-                                                           [NSString stringWithFormat:@"-1;;文字识别（Tesseract）失败：%@（可在设置 → OCR 自检 里查看引擎状态）\r\n", reason]}];
+                                                           [NSString stringWithFormat:@"-1;;文字识别（Tesseract）失败：%@。请到 设置 → 文字识别引擎 自行改用系统 Vision 或云 OCR（不会自动切换）。\r\n", reason]}];
+        return nil;
+    }
+    return [self joinOcrResponses:responses scale:scale];
+}
+
+- (NSString *)recognizeWithCloud:(NSString *)engine error:(NSError **)error
+{
+    NSDictionary *cfg = ZXOcrCloudConfig(engine);
+    NSString *key = cfg[@"key"];
+    NSString *secret = cfg[@"secret"];
+    if (![key isKindOfClass:[NSString class]] || !key.length ||
+        ![secret isKindOfClass:[NSString class]] || !secret.length)
+    {
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                           [NSString stringWithFormat:@"-1;;%@没填密钥。请到 设置 → 云 OCR 配置 填写 API Key 和 Secret Key（不会自动切换引擎）。\r\n", ZXOcrEngineName(engine)]}];
         return nil;
     }
 
-    NSMutableArray *result = [NSMutableArray array];
-    for (NSDictionary *resp in responses)
-    {
-        if (![resp[@"type"] isEqualToString:@"lines"]) continue;
-        NSArray *lines = resp[@"data"];
-        if (![lines isKindOfClass:[NSArray class]]) continue;
-        for (id item in lines)
-        {
-            if (![item isKindOfClass:[NSString class]] || [item length] == 0) continue;
-            [result addObject:[NSString stringWithFormat:@"%@,,0,,0,,0,,0", item]];
-        }
-    }
+    CGFloat scale = 1.0;
+    int psm = 6;
+    NSString *imagePath = [self prepareImageForEngine:engine scale:&scale psm:&psm error:error];
+    if (!imagePath) return nil;
 
-    return [result componentsJoinedByString:@";;"];
+    NSMutableDictionary *command = [@{@"cmd": @"ocr_cloud",
+                                      @"provider": engine,
+                                      @"path": imagePath,
+                                      @"key": key,
+                                      @"secret": secret} mutableCopy];
+    if ([cfg[@"region"] isKindOfClass:[NSString class]] && [cfg[@"region"] length]) command[@"region"] = cfg[@"region"];
+    if ([cfg[@"language"] isKindOfClass:[NSString class]] && [cfg[@"language"] length]) command[@"language"] = cfg[@"language"];
+
+    NSString *execError = nil;
+    NSArray *responses = ZXRunnerRequestWithTimeout(command, 30.0, &execError);
+    [[NSFileManager defaultManager] removeItemAtPath:imagePath error:NULL];
+
+    if (!responses)
+    {
+        NSString *reason = execError.length ? execError : @"未获得识别结果";
+        ZXOcrDebugLog([NSString stringWithFormat:@"cloud %@ failed reason=%@", engine, reason]);
+        if (error) *error = [NSError errorWithDomain:@"com.zjx.zxtouchsp" code:999
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                           [NSString stringWithFormat:@"-1;;%@识别失败：%@。请到 设置 → 文字识别引擎 自行改用其他引擎（不会自动切换）。\r\n", ZXOcrEngineName(engine), reason]}];
+        return nil;
+    }
+    return [self joinOcrResponses:responses scale:scale];
 }
 
 - (NSArray*)areasOfText {
@@ -777,7 +888,7 @@ static NSDictionary *ZXOcrVisionStatus(void)
     }
 
     NSMutableArray *languages = [NSMutableArray array];
-    NSString *lastError = nil;
+    NSMutableArray *errors = [NSMutableArray array];
     for (NSNumber *rev in @[@3, @2, @1])
     {
         NSError *err = nil;
@@ -790,7 +901,7 @@ static NSDictionary *ZXOcrVisionStatus(void)
             info[@"revision"] = rev;
             break;
         }
-        if (err) lastError = err.localizedDescription;
+        if (err) [errors addObject:[NSString stringWithFormat:@"rev %d: %@", [rev intValue], err.localizedDescription]];
     }
 
     if (languages.count)
@@ -800,9 +911,10 @@ static NSDictionary *ZXOcrVisionStatus(void)
         info[@"languages"] = languages;
         info[@"supports_zh"] = @([languages containsObject:@"zh-Hans"] || [languages containsObject:@"zh-Hant"]);
     }
-    else if (lastError.length)
+    else
     {
-        info[@"error"] = lastError;
+        info[@"errors"] = errors;
+        info[@"error"] = errors.count ? [errors componentsJoinedByString:@" | "] : @"没有返回可用语言";
     }
     return info;
 }

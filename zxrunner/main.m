@@ -12,10 +12,13 @@
 #import <fcntl.h>
 #import <spawn.h>
 #import <string.h>
+#import <math.h>
 #import <pthread.h>
 #import <dlfcn.h>
 #import <Vision/Vision.h>
 #import <CoreImage/CoreImage.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <CommonCrypto/CommonHMAC.h>
 
 #define ZXRUNNER_SOCKET_PATH "/tmp/zxrunner.sock"
 #define ZXRUNNER_VERSION "1.1.0"
@@ -44,6 +47,12 @@ static void (*p_tessDeleteText)(char *);
 static void (*p_tessDelete)(void *);
 static void *(*p_pixRead)(const char *);
 static void (*p_pixDestroy)(void **);
+static void *(*p_tessIterator)(void *);
+static void (*p_tessIteratorDelete)(void *);
+static void *(*p_tessIteratorNext)(void *, int);
+static char *(*p_tessIteratorText)(void *, int);
+static void (*p_tessIteratorFreeText)(char *);
+static int (*p_tessIteratorBox)(void *, int, int *, int *, int *, int *);
 
 /*
 Tesseract 这一侧的三个老毛病，全在这里修掉：
@@ -196,6 +205,12 @@ static int zx_tess_load(void)
     p_tessGetText = (char *(*)(void *))dlsym(tess, "TessBaseAPIGetUTF8Text");
     p_tessDeleteText = (void (*)(char *))dlsym(tess, "TessDeleteText");
     p_tessDelete = (void (*)(void *))dlsym(tess, "TessBaseAPIDelete");
+    p_tessIterator = (void *(*)(void *))dlsym(tess, "TessBaseAPIGetIterator");
+    p_tessIteratorDelete = (void (*)(void *))dlsym(tess, "TessResultIteratorDelete");
+    p_tessIteratorNext = (void *(*)(void *, int))dlsym(tess, "TessResultIteratorNext");
+    p_tessIteratorText = (char *(*)(void *, int))dlsym(tess, "TessResultIteratorGetUTF8Text");
+    p_tessIteratorFreeText = (void (*)(char *))dlsym(tess, "TessDeleteText");
+    p_tessIteratorBox = (int (*)(void *, int, int *, int *, int *, int *))dlsym(tess, "TessResultIteratorGetBoundingBox");
 
     if (!p_pixRead || !p_pixDestroy || !p_tessCreate || !p_tessInit3 || !p_tessSetPsm ||
         !p_tessSetImage2 || !p_tessGetText || !p_tessDeleteText || !p_tessDelete)
@@ -647,6 +662,9 @@ static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
         return -1;
     }
 
+    double scale = [cmd[@"scale"] doubleValue];
+    if (scale <= 0) scale = 1;
+
     p_tessSetPsm(api, psm);
     p_tessSetImage2(api, pix);
     char *text = p_tessGetText(api);
@@ -662,10 +680,37 @@ static int handle_ocr_tess_locked(int client, NSDictionary *cmd)
     p_tessDeleteText(text);
 
     NSMutableArray *lines = [NSMutableArray array];
-    for (NSString *line in [utf8 componentsSeparatedByString:@"\n"])
+    if (p_tessIterator && p_tessIteratorNext && p_tessIteratorText && p_tessIteratorBox && p_tessIteratorDelete)
     {
-        NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (trimmed.length > 0) [lines addObject:trimmed];
+        void *iterator = p_tessIterator(api);
+        void *it = iterator;
+        while (it)
+        {
+            char *raw = p_tessIteratorText(it, 2);
+            NSString *line = raw ? [NSString stringWithUTF8String:raw] : nil;
+            if (raw) p_tessIteratorFreeText(raw);
+            NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length)
+            {
+                int l = 0, t = 0, r = 0, b = 0;
+                p_tessIteratorBox(it, 2, &l, &t, &r, &b);
+                [lines addObject:@{ @"text": trimmed,
+                                    @"x": @((int)lround(l / scale)),
+                                    @"y": @((int)lround(t / scale)),
+                                    @"w": @((int)lround((r - l) / scale)),
+                                    @"h": @((int)lround((b - t) / scale)) }];
+            }
+            it = p_tessIteratorNext(it, 2);
+        }
+        if (iterator) p_tessIteratorDelete(iterator);
+    }
+    if (lines.count == 0)
+    {
+        for (NSString *line in [utf8 componentsSeparatedByString:@"\n"])
+        {
+            NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length) [lines addObject:@{ @"text": trimmed, @"x": @0, @"y": @0, @"w": @0, @"h": @0 }];
+        }
     }
 
     send_json_object(client, @{ @"type": @"lines", @"data": lines });
@@ -679,6 +724,308 @@ static int handle_ocr_tess(int client, NSDictionary *cmd)
     int ret = handle_ocr_tess_locked(client, cmd);
     pthread_mutex_unlock(&g_tessMutex);
     return ret;
+}
+
+static NSString *ZXCloudHex(NSData *data)
+{
+    const unsigned char *bytes = data.bytes;
+    NSMutableString *out = [NSMutableString stringWithCapacity:data.length * 2];
+    for (NSUInteger i = 0; i < data.length; i++) [out appendFormat:@"%02x", bytes[i]];
+    return out;
+}
+
+static NSData *ZXCloudHMAC(NSData *key, NSData *message, CCAlgorithm algorithm)
+{
+    size_t length = algorithm == kCCHmacAlgSHA1 ? CC_SHA1_DIGEST_LENGTH : CC_SHA256_DIGEST_LENGTH;
+    NSMutableData *mac = [NSMutableData dataWithLength:length];
+    CCHmac(algorithm, key.bytes, key.length, message.bytes, message.length, mac.mutableBytes);
+    return mac;
+}
+
+static NSString *ZXCloudSHA256Hex(NSData *data)
+{
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return ZXCloudHex([NSData dataWithBytes:digest length:CC_SHA256_DIGEST_LENGTH]);
+}
+
+static NSString *ZXCloudEncode(NSString *value)
+{
+    NSMutableCharacterSet *allowed = [NSMutableCharacterSet alphanumericCharacterSet];
+    [allowed addCharactersInString:@"-_.~"];
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
+static NSData *ZXCloudHTTPRequest(NSURLRequest *request, NSString **errorText)
+{
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *body = nil;
+    __block NSHTTPURLResponse *response = nil;
+    __block NSError *transportError = nil;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            body = data;
+            response = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
+            transportError = error;
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC)) != 0)
+    {
+        [task cancel];
+        if (errorText) *errorText = @"云服务请求超时";
+        return nil;
+    }
+    if (transportError)
+    {
+        if (errorText) *errorText = transportError.localizedDescription ?: @"云服务网络错误";
+        return nil;
+    }
+    NSInteger status = response ? response.statusCode : 0;
+    if (status >= 400)
+    {
+        NSString *snippet = [[NSString alloc] initWithData:body ?: [NSData data] encoding:NSUTF8StringEncoding] ?: @"";
+        if (snippet.length > 160) snippet = [snippet substringToIndex:160];
+        if (errorText) *errorText = [NSString stringWithFormat:@"云服务返回 HTTP %ld：%@", (long)status, snippet];
+        return nil;
+    }
+    return body;
+}
+
+static NSError *ZXCloudAPIError(NSDictionary *json, NSString *fallback)
+{
+    if (![json isKindOfClass:[NSDictionary class]])
+    {
+        return [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:fallback}];
+    }
+    NSString *message = json[@"error_msg"] ?: json[@"error_description"] ?: json[@"message"] ?: json[@"Message"];
+    NSString *code = json[@"error_code"] ?: json[@"code"] ?: json[@"Code"];
+    NSDictionary *response = [json[@"Response"] isKindOfClass:[NSDictionary class]] ? json[@"Response"] : nil;
+    NSDictionary *inner = [response[@"Error"] isKindOfClass:[NSDictionary class]] ? response[@"Error"] : nil;
+    if (inner)
+    {
+        message = inner[@"Message"] ?: message;
+        code = inner[@"Code"] ?: code;
+    }
+    if (!message.length) return nil;
+    NSString *text = code ? [NSString stringWithFormat:@"%@：%@", code, message] : message;
+    return [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:text.length ? text : fallback}];
+}
+
+static NSArray *ZXCloudBaidu(NSString *path, NSString *key, NSString *secret, NSError **error)
+{
+    static NSString *token = nil;
+    static NSDate *tokenExpire = nil;
+    if (!token.length || [tokenExpire timeIntervalSinceNow] < 60)
+    {
+        NSString *url = [NSString stringWithFormat:@"https://aip.baidubce.com/oauth/2.0/token?grant_type=client_credentials&client_id=%@&client_secret=%@", ZXCloudEncode(key), ZXCloudEncode(secret)];
+        NSString *requestError = nil;
+        NSData *body = ZXCloudHTTPRequest([NSURLRequest requestWithURL:[NSURL URLWithString:url]], &requestError);
+        if (!body)
+        {
+            if (error) *error = [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:requestError ?: @"百度获取令牌失败"}];
+            return nil;
+        }
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+        NSError *apiError = ZXCloudAPIError(json, @"百度获取令牌失败");
+        if (apiError) { if (error) *error = apiError; return nil; }
+        NSString *fresh = json[@"access_token"];
+        if (![fresh isKindOfClass:[NSString class]] || !fresh.length)
+        {
+            if (error) *error = [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"百度没有返回 access_token"}];
+            return nil;
+        }
+        token = [fresh copy];
+        double expires = [json[@"expires_in"] doubleValue];
+        tokenExpire = [NSDate dateWithTimeIntervalSinceNow:expires > 0 ? expires : 2592000];
+    }
+
+    NSString *base64 = [[NSData dataWithContentsOfFile:path] base64EncodedStringWithOptions:0];
+    NSString *form = [NSString stringWithFormat:@"image=%@&language_type=CHN_ENG&detect_direction=false", ZXCloudEncode(base64)];
+    NSString *url = [NSString stringWithFormat:@"https://aip.baidubce.com/rest/2.0/ocr/v1/general?access_token=%@", ZXCloudEncode(token)];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url] cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:25];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [form dataUsingEncoding:NSUTF8StringEncoding];
+    [request setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+    NSString *requestError = nil;
+    NSData *body = ZXCloudHTTPRequest(request, &requestError);
+    if (!body)
+    {
+        if (error) *error = [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:requestError ?: @"百度识别请求失败"}];
+        return nil;
+    }
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    NSError *apiError = ZXCloudAPIError(json, @"百度识别失败");
+    if (apiError) { if (error) *error = apiError; return nil; }
+
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSDictionary *item in json[@"words_result"])
+    {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *text = item[@"words"];
+        if (![text isKindOfClass:[NSString class]] || !text.length) continue;
+        NSDictionary *location = [item[@"location"] isKindOfClass:[NSDictionary class]] ? item[@"location"] : nil;
+        [lines addObject:@{ @"text": text,
+                            @"x": location[@"left"] ?: @0,
+                            @"y": location[@"top"] ?: @0,
+                            @"w": location[@"width"] ?: @0,
+                            @"h": location[@"height"] ?: @0 }];
+    }
+    return lines;
+}
+
+static NSArray *ZXCloudTencent(NSString *path, NSString *secretId, NSString *secretKey, NSString *region, NSError **error)
+{
+    NSString *base64 = [[NSData dataWithContentsOfFile:path] base64EncodedStringWithOptions:0];
+    NSString *bodyString = [NSString stringWithFormat:@"{\"ImageBase64\":\"%@\",\"LanguageType\":\"zh\"}", base64];
+    NSData *body = [bodyString dataUsingEncoding:NSUTF8StringEncoding];
+
+    time_t now = time(NULL);
+    struct tm gmt;
+    gmtime_r(&now, &gmt);
+    char dateBuffer[16] = {0};
+    strftime(dateBuffer, sizeof(dateBuffer), "%Y-%m-%d", &gmt);
+    NSString *date = [NSString stringWithUTF8String:dateBuffer];
+    NSString *timestamp = [NSString stringWithFormat:@"%ld", (long)now];
+    NSString *host = @"ocr.tencentcloudapi.com";
+    NSString *canonical = [NSString stringWithFormat:@"POST\n/\n\ncontent-type:application/json; charset=utf-8\nhost:%@\n\ncontent-type;host\n%@", host, ZXCloudSHA256Hex(body)];
+    NSString *stringToSign = [NSString stringWithFormat:@"TC3-HMAC-SHA256\n%@\n%@/ocr/tc3_request\n%@", timestamp, date, ZXCloudSHA256Hex([canonical dataUsingEncoding:NSUTF8StringEncoding])];
+    NSData *secretDate = ZXCloudHMAC([[@"TC3" stringByAppendingString:secretKey] dataUsingEncoding:NSUTF8StringEncoding], [date dataUsingEncoding:NSUTF8StringEncoding], kCCHmacAlgSHA256);
+    NSData *secretService = ZXCloudHMAC(secretDate, [@"ocr" dataUsingEncoding:NSUTF8StringEncoding], kCCHmacAlgSHA256);
+    NSData *secretSigning = ZXCloudHMAC(secretService, [@"tc3_request" dataUsingEncoding:NSUTF8StringEncoding], kCCHmacAlgSHA256);
+    NSString *signature = ZXCloudHex(ZXCloudHMAC(secretSigning, [stringToSign dataUsingEncoding:NSUTF8StringEncoding], kCCHmacAlgSHA256));
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://%@", host]] cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:25];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = body;
+    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:host forHTTPHeaderField:@"Host"];
+    [request setValue:[NSString stringWithFormat:@"TC3-HMAC-SHA256 Credential=%@/%@/ocr/tc3_request, SignedHeaders=content-type;host, Signature=%@", secretId, date, signature] forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"GeneralBasicOCR" forHTTPHeaderField:@"X-TC-Action"];
+    [request setValue:timestamp forHTTPHeaderField:@"X-TC-Timestamp"];
+    [request setValue:@"2018-11-19" forHTTPHeaderField:@"X-TC-Version"];
+    [request setValue:region.length ? region : @"ap-guangzhou" forHTTPHeaderField:@"X-TC-Region"];
+
+    NSString *requestError = nil;
+    NSData *responseBody = ZXCloudHTTPRequest(request, &requestError);
+    if (!responseBody)
+    {
+        if (error) *error = [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:requestError ?: @"腾讯识别请求失败"}];
+        return nil;
+    }
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:responseBody options:0 error:NULL];
+    NSError *apiError = ZXCloudAPIError(json, @"腾讯识别失败");
+    if (apiError) { if (error) *error = apiError; return nil; }
+
+    NSMutableArray *lines = [NSMutableArray array];
+    NSArray *detections = json[@"Response"][@"TextDetections"];
+    for (NSDictionary *item in detections)
+    {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *text = item[@"DetectedText"];
+        if (![text isKindOfClass:[NSString class]] || !text.length) continue;
+        NSDictionary *box = [item[@"ItemPolygon"] isKindOfClass:[NSDictionary class]] ? item[@"ItemPolygon"] : nil;
+        [lines addObject:@{ @"text": text,
+                            @"x": box[@"X"] ?: @0,
+                            @"y": box[@"Y"] ?: @0,
+                            @"w": box[@"Width"] ?: @0,
+                            @"h": box[@"Height"] ?: @0 }];
+    }
+    return lines;
+}
+
+static NSArray *ZXCloudAliyun(NSString *path, NSString *accessId, NSString *accessSecret, NSString *region, NSError **error)
+{
+    time_t now = time(NULL);
+    struct tm gmt;
+    gmtime_r(&now, &gmt);
+    char stamp[32] = {0};
+    strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &gmt);
+
+    NSDictionary *parameters = @{ @"AccessKeyId": accessId,
+                                  @"Action": @"RecognizeGeneral",
+                                  @"Format": @"JSON",
+                                  @"RegionId": region.length ? region : @"cn-shanghai",
+                                  @"SignatureMethod": @"HMAC-SHA1",
+                                  @"SignatureNonce": [[NSUUID UUID] UUIDString],
+                                  @"SignatureVersion": @"1.0",
+                                  @"Timestamp": [NSString stringWithUTF8String:stamp],
+                                  @"Version": @"2019-12-30" };
+    NSArray *keys = [[parameters allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray *pairs = [NSMutableArray array];
+    for (NSString *key in keys) [pairs addObject:[NSString stringWithFormat:@"%@=%@", ZXCloudEncode(key), ZXCloudEncode(parameters[key])]];
+    NSString *canonical = [pairs componentsJoinedByString:@"&"];
+    NSString *stringToSign = [NSString stringWithFormat:@"POST&%@&%@", ZXCloudEncode(@"/"), ZXCloudEncode(canonical)];
+    NSData *signature = ZXCloudHMAC([[accessSecret stringByAppendingString:@"&"] dataUsingEncoding:NSUTF8StringEncoding], [stringToSign dataUsingEncoding:NSUTF8StringEncoding], kCCHmacAlgSHA1);
+    NSString *url = [NSString stringWithFormat:@"https://ocr.%@.aliyuncs.com/?%@&Signature=%@", region.length ? region : @"cn-shanghai", canonical, ZXCloudEncode([signature base64EncodedStringWithOptions:0])];
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url] cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:25];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [NSData dataWithContentsOfFile:path];
+    [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+    NSString *requestError = nil;
+    NSData *body = ZXCloudHTTPRequest(request, &requestError);
+    if (!body)
+    {
+        if (error) *error = [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:requestError ?: @"阿里识别请求失败"}];
+        return nil;
+    }
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    NSError *apiError = ZXCloudAPIError(json, @"阿里识别失败");
+    if (apiError) { if (error) *error = apiError; return nil; }
+
+    id dataValue = json[@"Data"];
+    NSDictionary *inner = nil;
+    if ([dataValue isKindOfClass:[NSDictionary class]]) inner = dataValue;
+    else if ([dataValue isKindOfClass:[NSString class]])
+    {
+        NSData *innerData = [dataValue dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = [NSJSONSerialization JSONObjectWithData:innerData options:0 error:NULL];
+        if ([parsed isKindOfClass:[NSDictionary class]]) inner = parsed;
+    }
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSDictionary *item in inner[@"prism_wordsInfo"])
+    {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *text = item[@"word"];
+        if (![text isKindOfClass:[NSString class]] || !text.length) continue;
+        [lines addObject:@{ @"text": text,
+                            @"x": item[@"x"] ?: @0,
+                            @"y": item[@"y"] ?: @0,
+                            @"w": item[@"width"] ?: @0,
+                            @"h": item[@"height"] ?: @0 }];
+    }
+    return lines;
+}
+
+static int handle_ocr_cloud(int client, NSDictionary *cmd)
+{
+    NSString *provider = cmd[@"provider"];
+    NSString *path = cmd[@"path"];
+    NSString *key = cmd[@"key"];
+    NSString *secret = cmd[@"secret"];
+    NSString *region = cmd[@"region"];
+    if (![path isKindOfClass:[NSString class]] || !path.length)
+    {
+        send_json_object(client, @{ @"type": @"error", @"msg": @"缺图片路径" });
+        return -1;
+    }
+
+    NSError *error = nil;
+    NSArray *lines = nil;
+    if ([provider isEqualToString:@"cloud_baidu"]) lines = ZXCloudBaidu(path, key, secret, &error);
+    else if ([provider isEqualToString:@"cloud_tencent"]) lines = ZXCloudTencent(path, key, secret, region, &error);
+    else if ([provider isEqualToString:@"cloud_aliyun"]) lines = ZXCloudAliyun(path, key, secret, region, &error);
+    else error = [NSError errorWithDomain:@"zxcloud" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"未知的云服务"}];
+
+    if (error)
+    {
+        send_json_object(client, @{ @"type": @"error", @"msg": error.localizedDescription ?: @"云服务识别失败" });
+        return -1;
+    }
+    send_json_object(client, @{ @"type": @"lines", @"data": lines ?: @[] });
+    send_json_object(client, @{ @"type": @"done" });
+    return 0;
 }
 
 static void handle_client(int client)
@@ -709,6 +1056,8 @@ static void handle_client(int client)
                     handle_ocr(client, cmd);
                 } else if ([c isEqualToString:@"ocr_tess"]) {
                     handle_ocr_tess(client, cmd);
+                } else if ([c isEqualToString:@"ocr_cloud"]) {
+                    handle_ocr_cloud(client, cmd);
                 } else if ([c isEqualToString:@"ocr_status"]) {
                     handle_ocr_status(client);
                 } else if ([c isEqualToString:@"ocr_warmup"]) {

@@ -742,6 +742,7 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"屏幕坐标测试", @"secondary_title": @"点四角验证映射；左下角「测偏移」量注入精度", @"row_click_handler": NSStringFromSelector(@selector(handleTapTestWindowTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"Python 依赖检测", @"secondary_title": @"检查 python3 是否存在、能否运行、模块路径", @"row_click_handler": NSStringFromSelector(@selector(handlePythonCheckTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"文字识别引擎", @"secondary_title": [self ocrEngineSummary], @"row_click_handler": NSStringFromSelector(@selector(handleOcrEngineTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"云 OCR 配置", @"secondary_title": [self ocrCloudSummary], @"row_click_handler": NSStringFromSelector(@selector(handleOcrCloudConfigTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"OCR 自检", @"secondary_title": @"检查引擎是否可用，并识别当前屏幕画面", @"row_click_handler": NSStringFromSelector(@selector(handleOcrCheckTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"新建步骤默认值", @"secondary_title": @"可视化脚本新建步骤时的初始值，所有脚本共用", @"row_click_handler": NSStringFromSelector(@selector(handleStepDefaultsTap:))}
         ],
@@ -817,6 +818,7 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"屏幕坐标测试", @"secondary_title": @"点四角验证映射；左下角「测偏移」量注入精度", @"row_click_handler": NSStringFromSelector(@selector(handleTapTestWindowTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"Python 依赖检测", @"secondary_title": @"检查 python3 是否存在、能否运行、模块路径", @"row_click_handler": NSStringFromSelector(@selector(handlePythonCheckTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"文字识别引擎", @"secondary_title": [self ocrEngineSummary], @"row_click_handler": NSStringFromSelector(@selector(handleOcrEngineTap:))},
+            @{@"type": @(SETTING_CELL_ENTRY), @"title": @"云 OCR 配置", @"secondary_title": [self ocrCloudSummary], @"row_click_handler": NSStringFromSelector(@selector(handleOcrCloudConfigTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"OCR 自检", @"secondary_title": @"检查引擎是否可用，并识别当前屏幕画面", @"row_click_handler": NSStringFromSelector(@selector(handleOcrCheckTap:))},
             @{@"type": @(SETTING_CELL_ENTRY), @"title": @"新建步骤默认值", @"secondary_title": @"可视化脚本新建步骤时的初始值，所有脚本共用", @"row_click_handler": NSStringFromSelector(@selector(handleStepDefaultsTap:))}
         ],
@@ -1121,7 +1123,11 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
 #pragma mark - 文字识别：引擎选择 + 自检
 
 static NSString *ZXOcrEngineDisplayName(NSString *key) {
-    return [key isEqualToString:@"tesseract"] ? @"Tesseract（离线）" : @"系统 Vision";
+    if ([key isEqualToString:@"tesseract"]) return @"Tesseract（离线）";
+    if ([key isEqualToString:@"cloud_baidu"]) return @"云 OCR（百度）";
+    if ([key isEqualToString:@"cloud_tencent"]) return @"云 OCR（腾讯）";
+    if ([key isEqualToString:@"cloud_aliyun"]) return @"云 OCR（阿里）";
+    return @"系统 Vision";
 }
 
 - (NSString *)ocrEngineSummary {
@@ -1138,7 +1144,7 @@ static NSString *ZXOcrEngineDisplayName(NSString *key) {
         message:@"脚本里的「识字」用哪个引擎。选了哪个就只用哪个，不会自动换；跑不起来点下面的「OCR 自检」看原因。"
         preferredStyle:UIAlertControllerStyleActionSheet];
 
-    for (NSString *key in @[@"vision", @"tesseract"]) {
+    for (NSString *key in @[@"vision", @"tesseract", @"cloud_baidu", @"cloud_tencent", @"cloud_aliyun"]) {
         NSString *title = ZXOcrEngineDisplayName(key);
         if ([key isEqualToString:current]) title = [title stringByAppendingString:@" ✓"];
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -1162,13 +1168,84 @@ static NSString *ZXOcrEngineDisplayName(NSString *key) {
     [configManager save];
     [self reloadSettingsModel];
 
-    NSString *hint = [key isEqualToString:@"tesseract"]
-        ? @"Tesseract 在本地守护进程里跑，完全不依赖系统 Vision；认不准时可以换语言，或改回系统 Vision。"
-        : @"系统 Vision 由 iOS 自带，速度快、中文准；个别精简系统上用不了，那就换成 Tesseract。";
+    NSString *hint = nil;
+    if ([key isEqualToString:@"tesseract"]) {
+        hint = @"Tesseract 在本地守护进程里跑，完全不依赖系统 Vision；认不准时请到 设置 → 文字识别引擎 自行换引擎，不会自动切换。";
+    } else if ([key hasPrefix:@"cloud_"]) {
+        hint = @"云 OCR 会把裁出的识别区域上传到第三方并按服务商计费。请到 设置 → 云 OCR 配置 填密钥；失败不会自动切别的引擎。";
+    } else {
+        hint = @"系统 Vision 由 iOS 自带，速度快、中文准；个别系统用不了，请到 设置 → 文字识别引擎 自行换引擎，不会自动切换。";
+    }
     [Util showAlertBoxWithOneOption:self
                               title:[NSString stringWithFormat:@"已切换为 %@", ZXOcrEngineDisplayName(key)]
                             message:hint
                        buttonString:@"好的"];
+}
+
+- (NSString *)ocrCloudSummary {
+    NSDictionary *all = [configManager getValueFromKey:@"ocr_cloud"];
+    if (![all isKindOfClass:[NSDictionary class]]) return @"填服务商密钥，云 OCR 才会工作";
+    NSMutableArray *ready = [NSMutableArray array];
+    for (NSString *key in @[@"cloud_baidu", @"cloud_tencent", @"cloud_aliyun"]) {
+        NSDictionary *one = all[key];
+        if ([one isKindOfClass:[NSDictionary class]] && [one[@"key"] length] && [one[@"secret"] length]) {
+            [ready addObject:ZXOcrEngineDisplayName(key)];
+        }
+    }
+    return ready.count ? [NSString stringWithFormat:@"已配置：%@", [ready componentsJoinedByString:@" / "]]
+                       : @"填服务商密钥，云 OCR 才会工作";
+}
+
+- (void)handleOcrCloudConfigTap:(TableViewCellWithEntry *)cell {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"云 OCR 配置"
+        message:@"密钥只保存在本机配置文件；只有选中云引擎后才会上传识别区域。"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *key in @[@"cloud_baidu", @"cloud_tencent", @"cloud_aliyun"]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:ZXOcrEngineDisplayName(key)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) { [self showOcrCloudFieldsFor:key]; }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = cell ?: self.view;
+        sheet.popoverPresentationController.sourceRect = cell ? cell.bounds
+            : CGRectMake(self.view.bounds.size.width / 2.0, self.view.bounds.size.height / 2.0, 1, 1);
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showOcrCloudFieldsFor:(NSString *)key {
+    NSDictionary *all = [configManager getValueFromKey:@"ocr_cloud"];
+    NSDictionary *current = [all isKindOfClass:[NSDictionary class]] ? all[key] : nil;
+    if (![current isKindOfClass:[NSDictionary class]]) current = @{};
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:ZXOcrEngineDisplayName(key)
+        message:@"服务商控制台申请的密钥。区域可留空。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"API Key / SecretId / AccessKeyId";
+        field.text = current[@"key"] ?: @"";
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"Secret Key / SecretKey / AccessKeySecret";
+        field.text = current[@"secret"] ?: @"";
+        field.secureTextEntry = YES;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"区域（可留空）";
+        field.text = current[@"region"] ?: @"";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSMutableDictionary *updated = [all isKindOfClass:[NSDictionary class]] ? [all mutableCopy] : [NSMutableDictionary dictionary];
+        updated[key] = @{ @"key": alert.textFields[0].text ?: @"",
+                          @"secret": alert.textFields[1].text ?: @"",
+                          @"region": alert.textFields[2].text ?: @"" };
+        [configManager updateKey:@"ocr_cloud" forValue:updated];
+        [configManager save];
+        [self reloadSettingsModel];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)handleOcrCheckTap:(TableViewCellWithEntry *)cell {
@@ -1228,6 +1305,9 @@ static NSString *ZXOcrEngineDisplayName(NSString *key) {
             NSString *runError = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : nil;
             BOOL visionOK = [vision[@"available"] boolValue];
             BOOL tessOK = [tess[@"available"] boolValue];
+            NSDictionary *cloudAll = [configManager getValueFromKey:@"ocr_cloud"];
+            NSDictionary *cloudOne = [cloudAll isKindOfClass:[NSDictionary class]] ? cloudAll[engine] : nil;
+            BOOL cloudConfigured = [cloudOne isKindOfClass:[NSDictionary class]] && [cloudOne[@"key"] length] && [cloudOne[@"secret"] length];
 
             usable = runOK && lineCount > 0;
             if (!runOK) verdict = [NSString stringWithFormat:@"❌ OCR 失败（%@）", engineName];
@@ -1266,17 +1346,22 @@ static NSString *ZXOcrEngineDisplayName(NSString *key) {
             } else {
                 [panelText appendFormat:@"Tesseract：❌ %@\n", tess[@"error"] ?: @"不可用"];
             }
+            if ([engine hasPrefix:@"cloud_"]) {
+                [panelText appendFormat:@"云密钥：%@\n", cloudConfigured ? @"✅ 已填写" : @"❌ 未填写，请到 设置 → 云 OCR 配置"];
+            }
 
             if (!runOK) {
                 [panelText appendString:@"\n"];
                 if ([engine isEqualToString:@"tesseract"] && !tessOK) {
-                    [panelText appendString:@"建议：这台机器上 Tesseract 装不起来，先在「文字识别引擎」里改回系统 Vision。\n"];
+                    [panelText appendString:@"请到 设置 → 文字识别引擎 自行改用系统 Vision 或云 OCR（不会自动切换）。\n"];
                 } else if ([engine isEqualToString:@"vision"] && !visionOK) {
-                    [panelText appendString:@"建议：系统 Vision 不可用，先在「文字识别引擎」里换成 Tesseract。\n"];
+                    [panelText appendString:@"请到 设置 → 文字识别引擎 自行改用 Tesseract 或云 OCR（不会自动切换）。\n"];
+                } else if ([engine hasPrefix:@"cloud_"] && !cloudConfigured) {
+                    [panelText appendString:@"请到 设置 → 云 OCR 配置 填写密钥；或到 设置 → 文字识别引擎 自行改用本地引擎。\n"];
                 } else if ([engine isEqualToString:@"tesseract"] && tessOK) {
-                    [panelText appendString:@"建议：引擎在，但语言数据或图片有问题，把这份结果发群里。\n"];
+                    [panelText appendString:@"引擎在，但语言数据或图片有问题，把这份结果发群里。\n"];
                 } else {
-                    [panelText appendString:@"建议：先跑一次「Python 依赖检测」，确认 zxrunner 守护进程是否在运行。\n"];
+                    [panelText appendString:@"先跑一次「Python 依赖检测」，确认 zxrunner 守护进程是否在运行；再决定要不要到 设置 → 文字识别引擎 自行换引擎。\n"];
                 }
             }
 
@@ -1292,6 +1377,7 @@ static NSString *ZXOcrEngineDisplayName(NSString *key) {
             [full appendFormat:@"\n[Tesseract]\n可用=%@\n库=%@\nlept=%@\n数据目录=%@\n语言=%@\n错误=%@\n",
              tess[@"available"] ?: @"?", tess[@"lib_tesseract"] ?: @"?", tess[@"lib_lept"] ?: @"?",
              tess[@"tessdata"] ?: @"?", [tessLangs componentsJoinedByString:@","], tess[@"error"] ?: @"-"];
+            [full appendFormat:@"\n[云 OCR]\n当前=%@\n密钥=%@\n", engine, cloudConfigured ? @"已填" : @"未填"];
             if (lines.count > 0) [full appendFormat:@"\n[识别全文]\n%@\n", [lines componentsJoinedByString:@"\n"]];
 
             panel.fullReport = full;
