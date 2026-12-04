@@ -13,12 +13,12 @@
 #import <spawn.h>
 #import <string.h>
 #import <math.h>
+#import <time.h>
 #import <pthread.h>
 #import <dlfcn.h>
 #import <Vision/Vision.h>
 #import <CoreImage/CoreImage.h>
-#import <CommonCrypto/CommonDigest.h>
-#import <CommonCrypto/CommonHMAC.h>
+#import <CommonCrypto/CommonCrypto.h>
 
 #define ZXRUNNER_SOCKET_PATH "/tmp/zxrunner.sock"
 #define ZXRUNNER_VERSION "1.1.0"
