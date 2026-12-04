@@ -57,7 +57,7 @@ NSString *ZXOcrEngineKey(void)
 
 NSString *ZXOcrEngineName(NSString *key)
 {
-    if ([key isEqualToString:ZX_OCR_ENGINE_TESSERACT]) return @"Tesseract（离线）";
+    if ([key isEqualToString:ZX_OCR_ENGINE_TESSERACT]) return @"Tesseract";
     if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_BAIDU]) return @"云 OCR（百度）";
     if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_TENCENT]) return @"云 OCR（腾讯）";
     if ([key isEqualToString:ZX_OCR_ENGINE_CLOUD_ALIYUN]) return @"云 OCR（阿里）";

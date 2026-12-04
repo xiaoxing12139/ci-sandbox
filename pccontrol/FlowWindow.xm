@@ -2191,9 +2191,9 @@ static NSString *fwAppVersion(void)
 
 static NSArray<NSString *> *fwVersionURLs(void)
 {
-    return @[ @"https://api.github.com/repos/xiaoxing12138/zxtouch-rootless/releases/latest",
-              @"https://cdn.jsdelivr.net/gh/xiaoxing12138/zxtouch-rootless@main/version.json",
-              @"https://raw.githubusercontent.com/xiaoxing12138/zxtouch-rootless/main/version.json" ];
+    return @[ @"https://api.github.com/repos/xiaoxing12139/xk9q2m7v4p/releases/latest",
+              @"https://cdn.jsdelivr.net/gh/xiaoxing12139/xk9q2m7v4p@main/version.json",
+              @"https://raw.githubusercontent.com/xiaoxing12139/xk9q2m7v4p/main/version.json" ];
 }
 
 static NSString *fwCleanVersion(NSString *raw)

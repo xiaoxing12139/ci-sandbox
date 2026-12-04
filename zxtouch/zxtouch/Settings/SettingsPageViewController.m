@@ -1123,7 +1123,7 @@ static NSArray<NSString *> *ZXShortcutScriptPaths(void)
 #pragma mark - 文字识别：引擎选择 + 自检
 
 static NSString *ZXOcrEngineDisplayName(NSString *key) {
-    if ([key isEqualToString:@"tesseract"]) return @"Tesseract（离线）";
+    if ([key isEqualToString:@"tesseract"]) return @"Tesseract";
     if ([key isEqualToString:@"cloud_baidu"]) return @"云 OCR（百度）";
     if ([key isEqualToString:@"cloud_tencent"]) return @"云 OCR（腾讯）";
     if ([key isEqualToString:@"cloud_aliyun"]) return @"云 OCR（阿里）";
@@ -2032,9 +2032,9 @@ static NSString *ZXAboutNoticeText(void) {
 }
 
 static NSArray<NSString *> *ZXLatestVersionURLs(void) {
-    return @[ @"https://api.github.com/repos/xiaoxing12138/zxtouch-rootless/releases/latest",
-              @"https://cdn.jsdelivr.net/gh/xiaoxing12138/zxtouch-rootless@main/version.json",
-              @"https://raw.githubusercontent.com/xiaoxing12138/zxtouch-rootless/main/version.json" ];
+    return @[ @"https://api.github.com/repos/xiaoxing12139/xk9q2m7v4p/releases/latest",
+              @"https://cdn.jsdelivr.net/gh/xiaoxing12139/xk9q2m7v4p@main/version.json",
+              @"https://raw.githubusercontent.com/xiaoxing12139/xk9q2m7v4p/main/version.json" ];
 }
 
 static NSString *ZXCleanVersion(NSString *raw) {

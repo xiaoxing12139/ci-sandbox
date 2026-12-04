@@ -586,13 +586,13 @@ typedef NS_ENUM(NSInteger, FNPanelMode) {
     _newScriptBtn.hidden = !_pickingScript;
     [self refreshHistoryButtons];
 
-    // 顶行从右往左排：✕ / 保存 / 运行 / 设置 / 撤销 / 恢复 / 录制 / ＋（隐藏的不占位），剩下的左边给脚本选择（约占卡片 1/3）
+    // 顶行从右往左排：✕ / 保存 / 运行 / 设置 / 恢复 / 撤销 / B站 / 录制 / ＋（隐藏的不占位），剩下的左边给脚本选择（约占卡片 1/3）
     CGFloat topY = 6.0f, topH = 36.0f, gap = 6.0f;
     CGFloat rightX = cardW - 8.0f;
     _closeBtn.frame = CGRectMake(rightX - 32.0f, topY, 32.0f, topH);
     rightX -= (32.0f + gap);
 
-    NSArray<UIButton *> *topButtons = @[ _saveBtn, _runBtn, _flowSettingsBtn, _undoBtn, _redoBtn, _biliBtn, _recordBtn, _newScriptBtn ];
+    NSArray<UIButton *> *topButtons = @[ _saveBtn, _runBtn, _flowSettingsBtn, _redoBtn, _undoBtn, _biliBtn, _recordBtn, _newScriptBtn ];
     NSArray<NSNumber *> *topWidths = @[ @64.0, @64.0, @40.0, @34.0, @34.0, @110.0, @60.0, @40.0 ];
     for (NSUInteger i = 0; i < topButtons.count; i++) {
         UIButton *btn = topButtons[i];
